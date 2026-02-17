@@ -8,17 +8,19 @@ import argparse
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import time
 
 
 def parse_args():
-	parser = argparse.ArgumentParser(prog="dev-clean", description="Clean build artifacts in dev projects")
-	parser.add_argument("--root", type=Path, default=Path.home() / "dev", help="Root directory to scan")
-	parser.add_argument("--delete", action="store_true", help="Actually delete directories")
-	parser.add_argument("--stale", action="store_true", help="Only target dirs in projects inactive > N days")
+	parser = argparse.ArgumentParser(prog="devclean", description="Clean build artifacts in dev projects")
+	parser.add_argument("--root", type=Path, default=Path.home() / "dev")
+	parser.add_argument("--delete", action="store_true", help="Actually delete (skips dirs modified <24h)")
+	parser.add_argument("--force", action="store_true", help="Delete even recently modified dirs")
+	parser.add_argument("--stale", action="store_true", help="Only target projects inactive > N days")
 	parser.add_argument("--days", type=int, default=14, help="Stale threshold in days")
-	parser.add_argument("--type", dest="types", action="append", choices=["target", "node_modules", "venv"], help="Filter by type (can repeat)")
+	parser.add_argument("--type", dest="types", action="append", choices=["target", "node_modules", "venv"])
 	return parser.parse_args()
 
 
@@ -30,10 +32,8 @@ def find_artifacts(root: Path, type_filter: list[str] | None) -> list[Path]:
 	paths = [Path(line) for line in result.stdout.strip().splitlines() if line]
 
 	if type_filter:
-		mapped = set()
-		for t in type_filter:
-			mapped.add(".venv" if t == "venv" else t)
-		paths = [p for p in paths if p.name in mapped]
+		names = {".venv" if t == "venv" else t for t in type_filter}
+		paths = [p for p in paths if p.name in names]
 
 	return paths
 
@@ -44,6 +44,10 @@ def get_size_kb(path: Path) -> int:
 		return int(result.stdout.split()[0])
 	except (IndexError, ValueError):
 		return 0
+
+
+def dir_mtime(path: Path) -> float:
+	return path.stat().st_mtime
 
 
 def is_stale(project_root: Path, days: int) -> bool:
@@ -62,30 +66,8 @@ def format_size(kb: int) -> str:
 	return f"{kb:.0f} KB"
 
 
-def time_ago(path: Path) -> str:
-	try:
-		result = subprocess.run(
-			["fd", "-t", "f", ".", str(path), "--max-results", "1", "-x", "stat", "-f", "%m"],
-			capture_output=True, text=True,
-		)
-		timestamps = [int(line) for line in result.stdout.strip().splitlines() if line]
-		if not timestamps:
-			return "unknown"
-	except (ValueError, subprocess.SubprocessError):
-		return "unknown"
-
-	mtime = path.stat().st_mtime
-	for child in path.rglob("*"):
-		try:
-			t = child.stat().st_mtime
-			if t > mtime:
-				mtime = t
-		except OSError:
-			continue
-
-	now = datetime.now(timezone.utc).timestamp()
-	delta_days = int((now - mtime) / 86400)
-
+def time_ago(mtime: float) -> str:
+	delta_days = int((time() - mtime) / 86400)
 	if delta_days == 0:
 		return "today"
 	if delta_days == 1:
@@ -93,17 +75,16 @@ def time_ago(path: Path) -> str:
 	return f"{delta_days} days ago"
 
 
-def last_modified_days(path: Path) -> int:
-	mtime = path.stat().st_mtime
-	for child in path.rglob("*"):
-		try:
-			t = child.stat().st_mtime
-			if t > mtime:
-				mtime = t
-		except OSError:
-			continue
-	now = datetime.now(timezone.utc).timestamp()
-	return int((now - mtime) / 86400)
+def gather_entry(artifact: Path, root: Path, stale_days: int) -> dict:
+	project = artifact.parent
+	return {
+		"path": artifact,
+		"type": artifact.name + "/",
+		"project": str(project.relative_to(root)),
+		"size_kb": get_size_kb(artifact),
+		"mtime": dir_mtime(artifact),
+		"stale": is_stale(project, stale_days),
+	}
 
 
 def main():
@@ -119,19 +100,8 @@ def main():
 		print("No build artifacts found.")
 		return
 
-	entries = []
-	for artifact in artifacts:
-		project = artifact.parent
-		project_name = str(project.relative_to(root))
-		size_kb = get_size_kb(artifact)
-		stale = is_stale(project, args.days)
-		entries.append({
-			"path": artifact,
-			"type": artifact.name + "/",
-			"project": project_name,
-			"size_kb": size_kb,
-			"stale": stale,
-		})
+	with ThreadPoolExecutor() as pool:
+		entries = list(pool.map(lambda a: gather_entry(a, root, args.days), artifacts))
 
 	entries.sort(key=lambda e: e["size_kb"], reverse=True)
 
@@ -142,37 +112,59 @@ def main():
 		print("No matching artifacts found.")
 		return
 
+	now = time()
+
 	if args.delete:
 		total_freed = 0
+		skipped = 0
 		for e in entries:
-			print(f"Removing {e['type']:<16} {e['project']:<30} {format_size(e['size_kb']):>10}")
+			age_hours = (now - e["mtime"]) / 3600
+			if age_hours < 24 and not args.force:
+				print(f"  Skipping {e['type']:<16} {e['project']:<30} {format_size(e['size_kb']):>10}    (modified {age_hours:.0f}h ago)")
+				skipped += 1
+				continue
+			print(f"  Removing {e['type']:<16} {e['project']:<30} {format_size(e['size_kb']):>10}")
 			shutil.rmtree(e["path"])
 			total_freed += e["size_kb"]
-		print(f"\nFreed {format_size(total_freed)} across {len(entries)} directories")
+		print(f"\nFreed {format_size(total_freed)} across {len(entries) - skipped} directories")
+		if skipped:
+			print(f"Skipped {skipped} directories modified in the last 24h (use --force to override)")
 	else:
 		display_root = f"~/{root.relative_to(Path.home())}" if root != Path.home() else "~"
 		header = f"Build artifacts in {display_root}"
 		print(f"\n{header}")
 		print("=" * len(header))
 		print()
-		print(f"  {'TYPE':<16}{'PROJECT':<30}{'SIZE':>10}    {'LAST ACTIVE'}")
+		print(f"  {'TYPE':<16}{'PROJECT':<30}{'SIZE':>10}    {'LAST MODIFIED'}")
 
 		stale_count = 0
+		recent_count = 0
 		for e in entries:
-			ago = time_ago(e["path"])
-			stale_marker = "  *stale" if e["stale"] else ""
+			age_hours = (now - e["mtime"]) / 3600
+			stale_marker = ""
 			if e["stale"]:
+				stale_marker = "  *stale"
 				stale_count += 1
-			print(f"  {e['type']:<16}{e['project']:<30}{format_size(e['size_kb']):>10}    {ago}{stale_marker}")
+			elif age_hours < 24:
+				stale_marker = "  *recent"
+				recent_count += 1
+			print(f"  {e['type']:<16}{e['project']:<30}{format_size(e['size_kb']):>10}    {time_ago(e['mtime'])}{stale_marker}")
 
 		total_kb = sum(e["size_kb"] for e in entries)
 		print()
-		stale_info = f" ({stale_count} stale)" if stale_count else ""
-		print(f"  Total: {format_size(total_kb)} across {len(entries)} directories{stale_info}")
+		info_parts = []
+		if recent_count:
+			info_parts.append(f"{recent_count} recent")
+		if stale_count:
+			info_parts.append(f"{stale_count} stale")
+		info = f" ({', '.join(info_parts)})" if info_parts else ""
+		print(f"  Total: {format_size(total_kb)} across {len(entries)} directories{info}")
 		print()
 		if stale_count:
-			print(f"  To delete stale only:  dev-clean --delete --stale")
-		print(f"  To delete all:         dev-clean --delete")
+			print(f"  devclean --delete --stale")
+		print(f"  devclean --delete")
+		if recent_count:
+			print(f"  devclean --delete --force")
 		print()
 
 
