@@ -1,9 +1,12 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, stderr, stdout, Write};
+use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use bytesize::ByteSize;
 use crossterm::{
@@ -24,6 +27,12 @@ struct DirInfo {
     dtype: String,
 }
 
+enum ScanMsg {
+    Scanning(String),
+    Found(DirInfo),
+    Done,
+}
+
 struct App {
     dirs: Vec<DirInfo>,
     selected: Vec<bool>,
@@ -31,10 +40,13 @@ struct App {
     results: Vec<(String, bool)>,
     total_freed: u64,
     phase: Phase,
+    scan_rx: Option<mpsc::Receiver<ScanMsg>>,
+    scan_status: String,
 }
 
 #[derive(PartialEq)]
 enum Phase {
+    Scanning,
     Selecting,
     Confirming,
     Deleting,
@@ -90,10 +102,9 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
-fn scan(root: &Path) -> Vec<DirInfo> {
+fn scan_bg(root: PathBuf, tx: mpsc::Sender<ScanMsg>) {
     let targets: HashSet<&str> = TARGET_DIRS.iter().copied().collect();
-    let mut results = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![root.clone()];
 
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -111,20 +122,20 @@ fn scan(root: &Path) -> Vec<DirInfo> {
 
             if targets.contains(name_str) {
                 let path = entry.path();
-                eprint!("\r\x1b[K  {}", path.display());
+                let _ = tx.send(ScanMsg::Scanning(path.display().to_string()));
                 let size = dir_size(&path);
                 if size >= MIN_SIZE_MB * 1024 * 1024 {
                     let rel_path = path
-                        .strip_prefix(root)
+                        .strip_prefix(&root)
                         .unwrap_or(&path)
                         .display()
                         .to_string();
-                    results.push(DirInfo {
+                    let _ = tx.send(ScanMsg::Found(DirInfo {
                         path,
                         rel_path,
                         size,
                         dtype: name_str.to_string(),
-                    });
+                    }));
                 }
             } else if !name_str.starts_with('.') {
                 stack.push(entry.path());
@@ -132,26 +143,101 @@ fn scan(root: &Path) -> Vec<DirInfo> {
         }
     }
 
-    eprint!("\r\x1b[K");
-    stderr().flush().ok();
-    results.sort_by(|a, b| a.dtype.cmp(&b.dtype).then(b.size.cmp(&a.size)));
-    results
+    let _ = tx.send(ScanMsg::Done);
 }
 
 impl App {
-    fn new(dirs: Vec<DirInfo>) -> Self {
-        let len = dirs.len();
-        let mut table_state = TableState::default();
-        if len > 0 {
-            table_state.select(Some(0));
-        }
+    fn new(scan_rx: mpsc::Receiver<ScanMsg>) -> Self {
         Self {
-            dirs,
-            selected: vec![false; len],
-            table_state,
+            dirs: Vec::new(),
+            selected: Vec::new(),
+            table_state: TableState::default(),
             results: Vec::new(),
             total_freed: 0,
-            phase: Phase::Selecting,
+            phase: Phase::Scanning,
+            scan_rx: Some(scan_rx),
+            scan_status: "Starting scan...".into(),
+        }
+    }
+
+    fn poll_scan(&mut self) {
+        if self.scan_rx.is_none() {
+            return;
+        }
+        let mut need_resort = false;
+        let mut finished = false;
+
+        loop {
+            let msg = self.scan_rx.as_ref().unwrap().try_recv();
+            match msg {
+                Ok(ScanMsg::Scanning(path)) => {
+                    self.scan_status = path;
+                }
+                Ok(ScanMsg::Found(dir)) => {
+                    self.dirs.push(dir);
+                    self.selected.push(false);
+                    need_resort = true;
+                }
+                Ok(ScanMsg::Done) => {
+                    finished = true;
+                    break;
+                }
+                Err(_) => {
+                    if matches!(
+                        self.scan_rx.as_ref().unwrap().try_recv(),
+                        Err(mpsc::TryRecvError::Disconnected)
+                    ) {
+                        finished = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        if need_resort {
+            self.resort();
+            if self.table_state.selected().is_none() {
+                self.table_state.select(Some(0));
+            }
+        }
+        if finished {
+            self.scan_rx = None;
+            if self.dirs.is_empty() {
+                self.phase = Phase::Done;
+                self.results
+                    .push(("No directories found larger than 50MB".into(), false));
+            } else {
+                self.phase = Phase::Selecting;
+            }
+        }
+    }
+
+    fn resort(&mut self) {
+        let cursor_path = self
+            .table_state
+            .selected()
+            .and_then(|i| self.dirs.get(i))
+            .map(|d| d.path.clone());
+
+        let mut indices: Vec<usize> = (0..self.dirs.len()).collect();
+        indices.sort_by(|&a, &b| {
+            self.dirs[a]
+                .dtype
+                .cmp(&self.dirs[b].dtype)
+                .then(self.dirs[b].size.cmp(&self.dirs[a].size))
+        });
+
+        let old_dirs = self.dirs.clone();
+        let old_selected = self.selected.clone();
+        for (new_i, &old_i) in indices.iter().enumerate() {
+            self.dirs[new_i] = old_dirs[old_i].clone();
+            self.selected[new_i] = old_selected[old_i];
+        }
+
+        if let Some(ref path) = cursor_path {
+            if let Some(pos) = self.dirs.iter().position(|d| &d.path == path) {
+                self.table_state.select(Some(pos));
+            }
         }
     }
 
@@ -261,11 +347,11 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     match app.phase {
         Phase::Done => draw_done(frame, area, app),
-        _ => draw_selecting(frame, area, app),
+        _ => draw_main(frame, area, app),
     }
 }
 
-fn draw_selecting(frame: &mut Frame, area: Rect, app: &mut App) {
+fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(5),
@@ -273,6 +359,9 @@ fn draw_selecting(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(area);
 
+    let scanning = app.phase == Phase::Scanning;
+
+    // Header
     let sel_text = if app.selected_count() > 0 {
         format!(
             " | Selected: {} ({})",
@@ -282,11 +371,13 @@ fn draw_selecting(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         String::new()
     };
+    let scan_indicator = if scanning { " ◐ scanning" } else { "" };
     let header = Paragraph::new(format!(
-        " {} dirs found ({}){}",
+        " {} dirs found ({}){}{}",
         app.dirs.len(),
         ByteSize(app.total_size()),
-        sel_text
+        sel_text,
+        scan_indicator,
     ))
     .block(
         Block::bordered()
@@ -295,74 +386,82 @@ fn draw_selecting(frame: &mut Frame, area: Rect, app: &mut App) {
     );
     frame.render_widget(header, chunks[0]);
 
-    let max_size = app.dirs.iter().map(|d| d.size).max().unwrap_or(1);
+    if app.dirs.is_empty() && scanning {
+        let scanning_text = Paragraph::new(format!("\n  {}", app.scan_status))
+            .block(Block::bordered())
+            .style(Style::default().fg(Color::DarkGray));
+        frame.render_widget(scanning_text, chunks[1]);
+    } else {
+        let max_size = app.dirs.iter().map(|d| d.size).max().unwrap_or(1);
 
-    let rows: Vec<Row> = app
-        .dirs
-        .iter()
-        .enumerate()
-        .map(|(i, dir)| {
-            let check = if app.selected[i] { "✓" } else { " " };
-            let bar_w = 15;
-            let filled = (dir.size as f64 / max_size as f64 * bar_w as f64) as usize;
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-            let pct = if app.total_size() > 0 {
-                dir.size as f64 / app.total_size() as f64 * 100.0
-            } else {
-                0.0
-            };
-            let action = if dir.dtype == ".git" { "gc" } else { "rm" };
-
-            Row::new(vec![
-                Cell::from(format!("[{}]", check)).style(if app.selected[i] {
-                    Style::default().fg(Color::Green)
+        let rows: Vec<Row> = app
+            .dirs
+            .iter()
+            .enumerate()
+            .map(|(i, dir)| {
+                let check = if app.selected[i] { "✓" } else { " " };
+                let bar_w = 15;
+                let filled = (dir.size as f64 / max_size as f64 * bar_w as f64) as usize;
+                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+                let pct = if app.total_size() > 0 {
+                    dir.size as f64 / app.total_size() as f64 * 100.0
                 } else {
-                    Style::default().fg(Color::DarkGray)
-                }),
-                Cell::from(format!("{:13}", dir.dtype))
-                    .style(Style::default().fg(type_color(&dir.dtype))),
-                Cell::from(dir.rel_path.clone()),
-                Cell::from(bar).style(Style::default().fg(Color::Cyan)),
-                Cell::from(format!("{:>9}", ByteSize(dir.size).to_string())),
-                Cell::from(format!("{:>5.1}%", pct)),
-                Cell::from(action).style(Style::default().fg(Color::DarkGray)),
-            ])
-        })
-        .collect();
+                    0.0
+                };
+                let action = if dir.dtype == ".git" { "gc" } else { "rm" };
 
-    let widths = [
-        Constraint::Length(3),
-        Constraint::Length(14),
-        Constraint::Min(20),
-        Constraint::Length(17),
-        Constraint::Length(10),
-        Constraint::Length(7),
-        Constraint::Length(3),
-    ];
+                Row::new(vec![
+                    Cell::from(format!("[{}]", check)).style(if app.selected[i] {
+                        Style::default().fg(Color::Green)
+                    } else {
+                        Style::default().fg(Color::DarkGray)
+                    }),
+                    Cell::from(format!("{:13}", dir.dtype))
+                        .style(Style::default().fg(type_color(&dir.dtype))),
+                    Cell::from(dir.rel_path.clone()),
+                    Cell::from(bar).style(Style::default().fg(Color::Cyan)),
+                    Cell::from(format!("{:>9}", ByteSize(dir.size).to_string())),
+                    Cell::from(format!("{:>5.1}%", pct)),
+                    Cell::from(action).style(Style::default().fg(Color::DarkGray)),
+                ])
+            })
+            .collect();
 
-    let table = Table::new(rows, widths)
-        .header(
-            Row::new(["", "Type", "Path", "", "Size", "%", ""])
-                .style(Style::default().bold().fg(Color::DarkGray)),
-        )
-        .block(Block::bordered())
-        .row_highlight_style(Style::default().bg(Color::DarkGray));
+        let widths = [
+            Constraint::Length(3),
+            Constraint::Length(14),
+            Constraint::Min(20),
+            Constraint::Length(17),
+            Constraint::Length(10),
+            Constraint::Length(7),
+            Constraint::Length(3),
+        ];
 
-    frame.render_stateful_widget(table, chunks[1], &mut app.table_state);
+        let table = Table::new(rows, widths)
+            .header(
+                Row::new(["", "Type", "Path", "", "Size", "%", ""])
+                    .style(Style::default().bold().fg(Color::DarkGray)),
+            )
+            .block(Block::bordered())
+            .row_highlight_style(Style::default().bg(Color::DarkGray));
 
-    let footer_text = if app.phase == Phase::Confirming {
-        format!(
+        frame.render_stateful_widget(table, chunks[1], &mut app.table_state);
+    }
+
+    // Footer
+    let footer_text = match app.phase {
+        Phase::Scanning => format!(" {}", app.scan_status),
+        Phase::Confirming => format!(
             " Delete {} dirs ({})? [y]es / [n]o / [q]uit",
             app.selected_count(),
             ByteSize(app.selected_size())
-        )
-    } else {
-        " ↑↓/jk move | Space select | a all | n none | Enter confirm | q quit".to_string()
+        ),
+        _ => " ↑↓/jk move | Space select | a all | n none | Enter confirm | q quit".to_string(),
     };
-    let footer_color = if app.phase == Phase::Confirming {
-        Color::Red
-    } else {
-        Color::DarkGray
+    let footer_color = match app.phase {
+        Phase::Scanning => Color::DarkGray,
+        Phase::Confirming => Color::Red,
+        _ => Color::DarkGray,
     };
     let footer = Paragraph::new(footer_text)
         .block(Block::bordered())
@@ -408,52 +507,55 @@ fn main() -> io::Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap());
 
-    eprintln!("devclean — scanning {}...", root.display());
-    let dirs = scan(&root);
-
-    if dirs.is_empty() {
-        eprintln!("No directories found larger than {}MB", MIN_SIZE_MB);
-        return Ok(());
-    }
-
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
 
-    let mut app = App::new(dirs);
+    let (tx, rx) = mpsc::channel();
+    let scan_root = root.clone();
+    thread::spawn(move || scan_bg(scan_root, tx));
+
+    let mut app = App::new(rx);
 
     loop {
+        app.poll_scan();
         terminal.draw(|f| draw(f, &mut app))?;
 
-        if let Event::Key(key) = event::read()? {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match app.phase {
-                Phase::Selecting => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Up | KeyCode::Char('k') => app.move_up(),
-                    KeyCode::Down | KeyCode::Char('j') => app.move_down(),
-                    KeyCode::Char(' ') => app.toggle(),
-                    KeyCode::Char('a') => app.select_all(),
-                    KeyCode::Char('n') => app.select_none(),
-                    KeyCode::Enter => {
-                        if app.selected_count() > 0 {
-                            app.phase = Phase::Confirming;
+        if event::poll(Duration::from_millis(50))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match app.phase {
+                    Phase::Scanning => match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        _ => {}
+                    },
+                    Phase::Selecting => match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        KeyCode::Up | KeyCode::Char('k') => app.move_up(),
+                        KeyCode::Down | KeyCode::Char('j') => app.move_down(),
+                        KeyCode::Char(' ') => app.toggle(),
+                        KeyCode::Char('a') => app.select_all(),
+                        KeyCode::Char('n') => app.select_none(),
+                        KeyCode::Enter => {
+                            if app.selected_count() > 0 {
+                                app.phase = Phase::Confirming;
+                            }
                         }
-                    }
-                    _ => {}
-                },
-                Phase::Confirming => match key.code {
-                    KeyCode::Char('y') | KeyCode::Enter => app.delete_selected(),
-                    KeyCode::Char('n') | KeyCode::Esc => app.phase = Phase::Selecting,
-                    KeyCode::Char('q') => break,
-                    _ => {}
-                },
-                Phase::Done | Phase::Deleting => match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => break,
-                    _ => {}
-                },
+                        _ => {}
+                    },
+                    Phase::Confirming => match key.code {
+                        KeyCode::Char('y') | KeyCode::Enter => app.delete_selected(),
+                        KeyCode::Char('n') | KeyCode::Esc => app.phase = Phase::Selecting,
+                        KeyCode::Char('q') => break,
+                        _ => {}
+                    },
+                    Phase::Done | Phase::Deleting => match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => break,
+                        _ => {}
+                    },
+                }
             }
         }
     }
