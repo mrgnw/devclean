@@ -291,6 +291,42 @@ impl App {
         self.selected.fill(false);
     }
 
+    fn toggle_type(&mut self) {
+        let Some(cur) = self.dirs.get(self.cursor()) else {
+            return;
+        };
+        let dtype = cur.dtype.clone();
+        let all_selected = self
+            .dirs
+            .iter()
+            .zip(&self.selected)
+            .all(|(d, &s)| d.dtype != dtype || s);
+        let new_val = !all_selected;
+        for (i, dir) in self.dirs.iter().enumerate() {
+            if dir.dtype == dtype {
+                self.selected[i] = new_val;
+            }
+        }
+    }
+
+    fn toggle_folder(&mut self) {
+        let Some(cur) = self.dirs.get(self.cursor()) else {
+            return;
+        };
+        let folder = top_folder(&cur.rel_path).to_string();
+        let all_selected = self
+            .dirs
+            .iter()
+            .zip(&self.selected)
+            .all(|(d, &s)| top_folder(&d.rel_path) != folder || s);
+        let new_val = !all_selected;
+        for (i, dir) in self.dirs.iter().enumerate() {
+            if top_folder(&dir.rel_path) == folder {
+                self.selected[i] = new_val;
+            }
+        }
+    }
+
     fn delete_selected(&mut self) {
         self.phase = Phase::Deleting;
         for (i, dir) in self.dirs.iter().enumerate() {
@@ -330,6 +366,10 @@ impl App {
         }
         self.phase = Phase::Done;
     }
+}
+
+fn top_folder(rel_path: &str) -> &str {
+    rel_path.split('/').next().unwrap_or(rel_path)
 }
 
 fn type_color(dtype: &str) -> Color {
@@ -456,7 +496,10 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             app.selected_count(),
             ByteSize(app.selected_size())
         ),
-        _ => " ↑↓/jk move | Space select | a all | n none | Enter confirm | q quit".to_string(),
+        _ => {
+            " ↑↓/jk move | Space sel | t type | f folder | a all | n none | Enter confirm | q quit"
+                .to_string()
+        }
     };
     let footer_color = match app.phase {
         Phase::Scanning => Color::DarkGray,
@@ -536,6 +579,8 @@ fn main() -> io::Result<()> {
                         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
                         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
                         KeyCode::Char(' ') => app.toggle(),
+                        KeyCode::Char('t') => app.toggle_type(),
+                        KeyCode::Char('f') => app.toggle_folder(),
                         KeyCode::Char('a') => app.select_all(),
                         KeyCode::Char('n') => app.select_none(),
                         KeyCode::Enter => {
