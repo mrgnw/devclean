@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{self, stdout};
@@ -33,15 +33,31 @@ enum ScanMsg {
     Done,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GroupMode {
+    ByType,
+    ByFolder,
+}
+
+#[derive(Clone)]
+enum ViewRow {
+    Header { key: String },
+    Item { dir_idx: usize },
+}
+
 struct App {
     dirs: Vec<DirInfo>,
     selected: Vec<bool>,
-    table_state: TableState,
     results: Vec<(String, bool)>,
     total_freed: u64,
     phase: Phase,
     scan_rx: Option<mpsc::Receiver<ScanMsg>>,
     scan_status: String,
+    group_mode: GroupMode,
+    collapsed: HashSet<String>,
+    view_rows: Vec<ViewRow>,
+    cursor: usize,
+    scroll_offset: usize,
 }
 
 #[derive(PartialEq)]
@@ -146,17 +162,79 @@ fn scan_bg(root: PathBuf, tx: mpsc::Sender<ScanMsg>) {
     let _ = tx.send(ScanMsg::Done);
 }
 
+fn top_folder(rel_path: &str) -> &str {
+    rel_path.split('/').next().unwrap_or(rel_path)
+}
+
+fn type_color(dtype: &str) -> Color {
+    match dtype {
+        "node_modules" => Color::Green,
+        "target" => Color::Yellow,
+        ".venv" => Color::Blue,
+        ".git" => Color::Magenta,
+        "docker" => Color::Cyan,
+        _ => Color::White,
+    }
+}
+
 impl App {
     fn new(scan_rx: mpsc::Receiver<ScanMsg>) -> Self {
         Self {
             dirs: Vec::new(),
             selected: Vec::new(),
-            table_state: TableState::default(),
             results: Vec::new(),
             total_freed: 0,
             phase: Phase::Scanning,
             scan_rx: Some(scan_rx),
             scan_status: "Starting scan...".into(),
+            group_mode: GroupMode::ByType,
+            collapsed: HashSet::new(),
+            view_rows: Vec::new(),
+            cursor: 0,
+            scroll_offset: 0,
+        }
+    }
+
+    fn group_key(&self, dir: &DirInfo) -> String {
+        match self.group_mode {
+            GroupMode::ByType => dir.dtype.clone(),
+            GroupMode::ByFolder => top_folder(&dir.rel_path).to_string(),
+        }
+    }
+
+    fn rebuild_view(&mut self) {
+        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, dir) in self.dirs.iter().enumerate() {
+            let key = self.group_key(dir);
+            groups.entry(key).or_default().push(i);
+        }
+
+        // Sort groups by total size descending
+        let mut group_list: Vec<(String, Vec<usize>)> = groups.into_iter().collect();
+        group_list.sort_by(|a, b| {
+            let sa: u64 = a.1.iter().map(|&i| self.dirs[i].size).sum();
+            let sb: u64 = b.1.iter().map(|&i| self.dirs[i].size).sum();
+            sb.cmp(&sa)
+        });
+
+        // Sort items within each group by size descending
+        for (_, indices) in &mut group_list {
+            indices.sort_by(|&a, &b| self.dirs[b].size.cmp(&self.dirs[a].size));
+        }
+
+        self.view_rows.clear();
+        for (key, indices) in &group_list {
+            self.view_rows.push(ViewRow::Header { key: key.clone() });
+            if !self.collapsed.contains(key) {
+                for &dir_idx in indices {
+                    self.view_rows.push(ViewRow::Item { dir_idx });
+                }
+            }
+        }
+
+        // Clamp cursor
+        if !self.view_rows.is_empty() && self.cursor >= self.view_rows.len() {
+            self.cursor = self.view_rows.len() - 1;
         }
     }
 
@@ -164,7 +242,7 @@ impl App {
         if self.scan_rx.is_none() {
             return;
         }
-        let mut need_resort = false;
+        let mut need_rebuild = false;
         let mut finished = false;
 
         loop {
@@ -176,7 +254,7 @@ impl App {
                 Ok(ScanMsg::Found(dir)) => {
                     self.dirs.push(dir);
                     self.selected.push(false);
-                    need_resort = true;
+                    need_rebuild = true;
                 }
                 Ok(ScanMsg::Done) => {
                     finished = true;
@@ -194,11 +272,8 @@ impl App {
             }
         }
 
-        if need_resort {
-            self.resort();
-            if self.table_state.selected().is_none() {
-                self.table_state.select(Some(0));
-            }
+        if need_rebuild {
+            self.rebuild_view();
         }
         if finished {
             self.scan_rx = None;
@@ -210,39 +285,6 @@ impl App {
                 self.phase = Phase::Selecting;
             }
         }
-    }
-
-    fn resort(&mut self) {
-        let cursor_path = self
-            .table_state
-            .selected()
-            .and_then(|i| self.dirs.get(i))
-            .map(|d| d.path.clone());
-
-        let mut indices: Vec<usize> = (0..self.dirs.len()).collect();
-        indices.sort_by(|&a, &b| {
-            self.dirs[a]
-                .dtype
-                .cmp(&self.dirs[b].dtype)
-                .then(self.dirs[b].size.cmp(&self.dirs[a].size))
-        });
-
-        let old_dirs = self.dirs.clone();
-        let old_selected = self.selected.clone();
-        for (new_i, &old_i) in indices.iter().enumerate() {
-            self.dirs[new_i] = old_dirs[old_i].clone();
-            self.selected[new_i] = old_selected[old_i];
-        }
-
-        if let Some(ref path) = cursor_path {
-            if let Some(pos) = self.dirs.iter().position(|d| &d.path == path) {
-                self.table_state.select(Some(pos));
-            }
-        }
-    }
-
-    fn cursor(&self) -> usize {
-        self.table_state.selected().unwrap_or(0)
     }
 
     fn selected_count(&self) -> usize {
@@ -262,24 +304,83 @@ impl App {
         self.dirs.iter().map(|d| d.size).sum()
     }
 
-    fn toggle(&mut self) {
-        let i = self.cursor();
-        if i < self.selected.len() {
-            self.selected[i] = !self.selected[i];
+    fn group_indices(&self, key: &str) -> Vec<usize> {
+        self.dirs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| self.group_key(d) == key)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn toggle_at_cursor(&mut self) {
+        match self.view_rows.get(self.cursor).cloned() {
+            Some(ViewRow::Item { dir_idx }) => {
+                self.selected[dir_idx] = !self.selected[dir_idx];
+            }
+            Some(ViewRow::Header { ref key, .. }) => {
+                let indices = self.group_indices(key);
+                let all_sel = indices.iter().all(|&i| self.selected[i]);
+                let new_val = !all_sel;
+                for i in indices {
+                    self.selected[i] = new_val;
+                }
+            }
+            None => {}
         }
     }
 
+    fn collapse_current(&mut self) {
+        match self.view_rows.get(self.cursor).cloned() {
+            Some(ViewRow::Header { ref key, .. }) => {
+                self.collapsed.insert(key.clone());
+                self.rebuild_view();
+            }
+            Some(ViewRow::Item { dir_idx }) => {
+                // Jump to parent header and collapse it
+                let key = self.group_key(&self.dirs[dir_idx]);
+                self.collapsed.insert(key.clone());
+                // Move cursor to the header
+                if let Some(pos) = self
+                    .view_rows
+                    .iter()
+                    .position(|r| matches!(r, ViewRow::Header { key: k, .. } if *k == key))
+                {
+                    self.cursor = pos;
+                }
+                self.rebuild_view();
+            }
+            None => {}
+        }
+    }
+
+    fn expand_current(&mut self) {
+        if let Some(ViewRow::Header { ref key, .. }) = self.view_rows.get(self.cursor).cloned() {
+            self.collapsed.remove(&*key);
+            self.rebuild_view();
+        }
+    }
+
+    fn cycle_group_mode(&mut self) {
+        self.group_mode = match self.group_mode {
+            GroupMode::ByType => GroupMode::ByFolder,
+            GroupMode::ByFolder => GroupMode::ByType,
+        };
+        self.collapsed.clear();
+        self.cursor = 0;
+        self.scroll_offset = 0;
+        self.rebuild_view();
+    }
+
     fn move_up(&mut self) {
-        let i = self.cursor();
-        if i > 0 {
-            self.table_state.select(Some(i - 1));
+        if self.cursor > 0 {
+            self.cursor -= 1;
         }
     }
 
     fn move_down(&mut self) {
-        let i = self.cursor();
-        if i + 1 < self.dirs.len() {
-            self.table_state.select(Some(i + 1));
+        if self.cursor + 1 < self.view_rows.len() {
+            self.cursor += 1;
         }
     }
 
@@ -289,42 +390,6 @@ impl App {
 
     fn select_none(&mut self) {
         self.selected.fill(false);
-    }
-
-    fn toggle_type(&mut self) {
-        let Some(cur) = self.dirs.get(self.cursor()) else {
-            return;
-        };
-        let dtype = cur.dtype.clone();
-        let all_selected = self
-            .dirs
-            .iter()
-            .zip(&self.selected)
-            .all(|(d, &s)| d.dtype != dtype || s);
-        let new_val = !all_selected;
-        for (i, dir) in self.dirs.iter().enumerate() {
-            if dir.dtype == dtype {
-                self.selected[i] = new_val;
-            }
-        }
-    }
-
-    fn toggle_folder(&mut self) {
-        let Some(cur) = self.dirs.get(self.cursor()) else {
-            return;
-        };
-        let folder = top_folder(&cur.rel_path).to_string();
-        let all_selected = self
-            .dirs
-            .iter()
-            .zip(&self.selected)
-            .all(|(d, &s)| top_folder(&d.rel_path) != folder || s);
-        let new_val = !all_selected;
-        for (i, dir) in self.dirs.iter().enumerate() {
-            if top_folder(&dir.rel_path) == folder {
-                self.selected[i] = new_val;
-            }
-        }
     }
 
     fn delete_selected(&mut self) {
@@ -368,21 +433,6 @@ impl App {
     }
 }
 
-fn top_folder(rel_path: &str) -> &str {
-    rel_path.split('/').next().unwrap_or(rel_path)
-}
-
-fn type_color(dtype: &str) -> Color {
-    match dtype {
-        "node_modules" => Color::Green,
-        "target" => Color::Yellow,
-        ".venv" => Color::Blue,
-        ".git" => Color::Magenta,
-        "docker" => Color::Cyan,
-        _ => Color::White,
-    }
-}
-
 fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     match app.phase {
@@ -412,10 +462,15 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         String::new()
     };
     let scan_indicator = if scanning { " ◐ scanning" } else { "" };
+    let mode_label = match app.group_mode {
+        GroupMode::ByType => "by type",
+        GroupMode::ByFolder => "by folder",
+    };
     let header = Paragraph::new(format!(
-        " {} dirs found ({}){}{}",
+        " {} dirs ({}) [{}]{}{}",
         app.dirs.len(),
         ByteSize(app.total_size()),
+        mode_label,
         sel_text,
         scan_indicator,
     ))
@@ -433,59 +488,147 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         frame.render_widget(scanning_text, chunks[1]);
     } else {
         let max_size = app.dirs.iter().map(|d| d.size).max().unwrap_or(1);
+        let total_size = app.total_size();
 
-        let rows: Vec<Row> = app
-            .dirs
-            .iter()
-            .enumerate()
-            .map(|(i, dir)| {
-                let check = if app.selected[i] { "✓" } else { " " };
-                let bar_w = 15;
-                let filled = (dir.size as f64 / max_size as f64 * bar_w as f64) as usize;
-                let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
-                let pct = if app.total_size() > 0 {
-                    dir.size as f64 / app.total_size() as f64 * 100.0
-                } else {
-                    0.0
-                };
-                let action = if dir.dtype == ".git" { "gc" } else { "rm" };
+        // Scrolling
+        let visible_height = chunks[1].height.saturating_sub(2) as usize; // borders
+        if app.cursor < app.scroll_offset {
+            app.scroll_offset = app.cursor;
+        } else if app.cursor >= app.scroll_offset + visible_height {
+            app.scroll_offset = app.cursor + 1 - visible_height;
+        }
 
-                Row::new(vec![
-                    Cell::from(format!("[{}]", check)).style(if app.selected[i] {
-                        Style::default().fg(Color::Green)
+        let mut lines: Vec<Line> = Vec::new();
+
+        for (row_idx, row) in app.view_rows.iter().enumerate() {
+            if row_idx < app.scroll_offset {
+                continue;
+            }
+            if lines.len() >= visible_height {
+                break;
+            }
+
+            let is_cursor = row_idx == app.cursor;
+
+            match row {
+                ViewRow::Header { key, .. } => {
+                    let indices = app.group_indices(key);
+                    let count = indices.len();
+                    let group_size: u64 = indices.iter().map(|&i| app.dirs[i].size).sum();
+                    let sel_count = indices.iter().filter(|&&i| app.selected[i]).count();
+                    let expanded = !app.collapsed.contains(key);
+                    let arrow = if expanded { "▼" } else { "▶" };
+
+                    let check_icon = if sel_count == count {
+                        "✓"
+                    } else if sel_count > 0 {
+                        "~"
                     } else {
-                        Style::default().fg(Color::DarkGray)
-                    }),
-                    Cell::from(format!("{:13}", dir.dtype))
-                        .style(Style::default().fg(type_color(&dir.dtype))),
-                    Cell::from(dir.rel_path.clone()),
-                    Cell::from(bar).style(Style::default().fg(Color::Cyan)),
-                    Cell::from(format!("{:>9}", ByteSize(dir.size).to_string())),
-                    Cell::from(format!("{:>5.1}%", pct)),
-                    Cell::from(action).style(Style::default().fg(Color::DarkGray)),
-                ])
-            })
-            .collect();
+                        " "
+                    };
+                    let check_color = if sel_count == count {
+                        Color::Green
+                    } else if sel_count > 0 {
+                        Color::Yellow
+                    } else {
+                        Color::DarkGray
+                    };
 
-        let widths = [
-            Constraint::Length(3),
-            Constraint::Length(14),
-            Constraint::Min(20),
-            Constraint::Length(17),
-            Constraint::Length(10),
-            Constraint::Length(7),
-            Constraint::Length(3),
-        ];
+                    let header_color = match app.group_mode {
+                        GroupMode::ByType => type_color(key),
+                        GroupMode::ByFolder => Color::White,
+                    };
 
-        let table = Table::new(rows, widths)
-            .header(
-                Row::new(["", "Type", "Path", "", "Size", "%", ""])
-                    .style(Style::default().bold().fg(Color::DarkGray)),
-            )
-            .block(Block::bordered())
-            .row_highlight_style(Style::default().bg(Color::DarkGray));
+                    let mut spans = vec![
+                        Span::styled(
+                            format!("[{}]", check_icon),
+                            Style::default().fg(check_color),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(format!("{} ", arrow), Style::default().fg(Color::DarkGray)),
+                        Span::styled(format!("{}", key), Style::default().fg(header_color).bold()),
+                        Span::styled(
+                            format!("  ({} dirs, {})", count, ByteSize(group_size)),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ];
 
-        frame.render_stateful_widget(table, chunks[1], &mut app.table_state);
+                    if sel_count > 0 {
+                        spans.push(Span::styled(
+                            format!("  [{}/{}]", sel_count, count),
+                            Style::default().fg(Color::Yellow),
+                        ));
+                    }
+
+                    let style = if is_cursor {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
+                    lines.push(Line::from(spans).style(style));
+                }
+                ViewRow::Item { dir_idx } => {
+                    let dir = &app.dirs[*dir_idx];
+                    let sel = app.selected[*dir_idx];
+                    let check = if sel { "✓" } else { " " };
+                    let check_color = if sel { Color::Green } else { Color::DarkGray };
+
+                    let bar_w = 12;
+                    let filled = (dir.size as f64 / max_size as f64 * bar_w as f64) as usize;
+                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+
+                    let pct = if total_size > 0 {
+                        dir.size as f64 / total_size as f64 * 100.0
+                    } else {
+                        0.0
+                    };
+
+                    let action = if dir.dtype == ".git" { "gc" } else { "rm" };
+
+                    let display_path = match app.group_mode {
+                        GroupMode::ByType => dir.rel_path.clone(),
+                        GroupMode::ByFolder => {
+                            // Strip top folder since it's in the header
+                            let rest = dir.rel_path.splitn(2, '/').nth(1);
+                            rest.unwrap_or(&dir.rel_path).to_string()
+                        }
+                    };
+
+                    let type_span = match app.group_mode {
+                        GroupMode::ByFolder => Span::styled(
+                            format!("{:13} ", dir.dtype),
+                            Style::default().fg(type_color(&dir.dtype)),
+                        ),
+                        GroupMode::ByType => Span::raw(""),
+                    };
+
+                    let spans = vec![
+                        Span::raw("  "),
+                        Span::styled(format!("[{}]", check), Style::default().fg(check_color)),
+                        Span::raw(" "),
+                        type_span,
+                        Span::raw(format!("{:<30} ", display_path)),
+                        Span::styled(bar, Style::default().fg(Color::Cyan)),
+                        Span::raw(format!(" {:>9}", ByteSize(dir.size).to_string())),
+                        Span::styled(
+                            format!(" {:>5.1}%", pct),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(format!(" {}", action), Style::default().fg(Color::DarkGray)),
+                    ];
+
+                    let style = if is_cursor {
+                        Style::default().bg(Color::DarkGray)
+                    } else {
+                        Style::default()
+                    };
+                    lines.push(Line::from(spans).style(style));
+                }
+            }
+        }
+
+        let list = Paragraph::new(lines).block(Block::bordered());
+        frame.render_widget(list, chunks[1]);
     }
 
     // Footer
@@ -496,13 +639,10 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
             app.selected_count(),
             ByteSize(app.selected_size())
         ),
-        _ => {
-            " ↑↓/jk move | Space sel | t type | f folder | a all | n none | Enter confirm | q quit"
-                .to_string()
-        }
+        _ => " ↑↓ move | Space sel | ←→ fold | Tab group | a all | n none | Enter go | q quit"
+            .to_string(),
     };
     let footer_color = match app.phase {
-        Phase::Scanning => Color::DarkGray,
         Phase::Confirming => Color::Red,
         _ => Color::DarkGray,
     };
@@ -578,9 +718,10 @@ fn main() -> io::Result<()> {
                         KeyCode::Char('q') | KeyCode::Esc => break,
                         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
                         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
-                        KeyCode::Char(' ') => app.toggle(),
-                        KeyCode::Char('t') => app.toggle_type(),
-                        KeyCode::Char('f') => app.toggle_folder(),
+                        KeyCode::Char(' ') => app.toggle_at_cursor(),
+                        KeyCode::Left | KeyCode::Char('h') => app.collapse_current(),
+                        KeyCode::Right | KeyCode::Char('l') => app.expand_current(),
+                        KeyCode::Tab => app.cycle_group_mode(),
                         KeyCode::Char('a') => app.select_all(),
                         KeyCode::Char('n') => app.select_none(),
                         KeyCode::Enter => {
