@@ -1,9 +1,21 @@
 [package]
 name = "devclean"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+description = "Clean rebuildable development artifacts across project trees"
+license = "MIT"
+repository = "https://github.com/mrgnw/devclean"
+homepage = "https://github.com/mrgnw/devclean"
+readme = "README.md"
+keywords = ["cleanup", "cli", "developer-tools", "rust"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 walkdir = "2"
 rayon = "1"
+serde = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

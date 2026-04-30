@@ -5,6 +5,18 @@ release:
 	cargo build --release
 
 install: release
-	cp target/release/devclean ~/.local/bin/
+	install -m 755 target/release/devclean "$HOME/.cargo/bin/devclean"
 
-ci: build
+check:
+	cargo check
+
+test:
+	cargo test
+
+fmt:
+	cargo fmt
+
+ci:
+	cargo fmt --check
+	cargo test
+	cargo check
