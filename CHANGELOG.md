@@ -9,4 +9,5 @@
 - split code into modules
 - add tests and CI workflow
 - add package metadata, README, and LICENSE
+- add proof-of-concept README disclaimer and usage notes
 - support cleaning `.svelte-kit`, `.wrangler`, `build`, and `dist`

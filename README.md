@@ -2,6 +2,12 @@
 
 Clean rebuildable development artifacts across project trees.
 
+## Status
+
+Proof of concept. Heavily LLM-assisted.
+
+It works for my setup now. Expect rough edges. Review deletions before you automate anything broad.
+
 ## What it cleans
 
 - `target`
@@ -88,8 +94,6 @@ If no scan root is configured and the session is interactive, `devclean` will of
 
 Use `--exclude-name` to skip large stateful directories during scans, or persist them via `devclean init`.
 
-## Publishing checklist
+## Notes
 
-- create `mrgnw/devclean`
-- push this directory to that repo
-- optionally run `cargo publish` if you want a public crate later
+This is aimed at source trees, not service data, databases, logs, or synced history folders. Use `--exclude-name` and config exclusions to keep scans focused.
