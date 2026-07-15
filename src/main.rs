@@ -25,6 +25,73 @@ struct DirInfo {
     rel_path: String,
     size: u64,
     dtype: String,
+    protected: bool,
+}
+
+fn protected_roots() -> Vec<PathBuf> {
+    let home = env::var("HOME").unwrap_or_default();
+    let config = PathBuf::from(&home).join(".config/kagaya/projects.toml");
+    let Ok(text) = fs::read_to_string(&config) else {
+        return Vec::new();
+    };
+    parse_roots(&text, &home)
+}
+
+fn parse_roots(text: &str, home: &str) -> Vec<PathBuf> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for value in table.values() {
+        let dir = match value {
+            toml::Value::String(s) => Some(s.as_str()),
+            toml::Value::Table(t) => t.get("dir").and_then(|v| v.as_str()),
+            _ => None,
+        };
+        let Some(dir) = dir else { continue };
+        let path = match dir.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(home).join(rest),
+            None => PathBuf::from(dir),
+        };
+        roots.push(path);
+    }
+    roots
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_roots_covers_kagaya_forms() {
+        let config = r#"
+drover = "/Users/m/dev/drover"
+speed = "~/dev/tailnet-speedtest"
+# gone = "/Users/m/dev/gone"
+
+[markito]
+dir = "/Users/m/dev/markito"
+autostart = true
+
+[meridian]
+run = "/Users/m/Library/pnpm/meridian"
+autostart = true
+"#;
+        let roots = parse_roots(config, "/Users/m");
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/Users/m/dev/drover"),
+                PathBuf::from("/Users/m/dev/markito"),
+                PathBuf::from("/Users/m/dev/tailnet-speedtest"),
+            ]
+        );
+
+        let hit = PathBuf::from("/Users/m/dev/drover/target");
+        assert!(roots.iter().any(|r| hit.starts_with(r)));
+        let miss = PathBuf::from("/Users/m/dev/drover-old/target");
+        assert!(!roots.iter().any(|r| miss.starts_with(r)));
+    }
 }
 
 enum ScanMsg {
@@ -118,7 +185,7 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
-fn scan_bg(root: PathBuf, tx: mpsc::Sender<ScanMsg>) {
+fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
     let targets: HashSet<&str> = TARGET_DIRS.iter().copied().collect();
     let mut stack = vec![root.clone()];
 
@@ -146,11 +213,13 @@ fn scan_bg(root: PathBuf, tx: mpsc::Sender<ScanMsg>) {
                         .unwrap_or(&path)
                         .display()
                         .to_string();
+                    let is_protected = protected.iter().any(|r| path.starts_with(r));
                     let _ = tx.send(ScanMsg::Found(DirInfo {
                         path,
                         rel_path,
                         size,
                         dtype: name_str.to_string(),
+                        protected: is_protected,
                     }));
                 }
             } else if !name_str.starts_with('.') {
@@ -316,11 +385,17 @@ impl App {
     fn toggle_at_cursor(&mut self) {
         match self.view_rows.get(self.cursor).cloned() {
             Some(ViewRow::Item { dir_idx }) => {
-                self.selected[dir_idx] = !self.selected[dir_idx];
+                if !self.dirs[dir_idx].protected {
+                    self.selected[dir_idx] = !self.selected[dir_idx];
+                }
             }
             Some(ViewRow::Header { ref key, .. }) => {
-                let indices = self.group_indices(key);
-                let all_sel = indices.iter().all(|&i| self.selected[i]);
+                let indices: Vec<usize> = self
+                    .group_indices(key)
+                    .into_iter()
+                    .filter(|&i| !self.dirs[i].protected)
+                    .collect();
+                let all_sel = !indices.is_empty() && indices.iter().all(|&i| self.selected[i]);
                 let new_val = !all_sel;
                 for i in indices {
                     self.selected[i] = new_val;
@@ -385,7 +460,9 @@ impl App {
     }
 
     fn select_all(&mut self) {
-        self.selected.fill(true);
+        for (i, dir) in self.dirs.iter().enumerate() {
+            self.selected[i] = !dir.protected;
+        }
     }
 
     fn select_none(&mut self) {
@@ -395,7 +472,7 @@ impl App {
     fn delete_selected(&mut self) {
         self.phase = Phase::Deleting;
         for (i, dir) in self.dirs.iter().enumerate() {
-            if !self.selected[i] {
+            if !self.selected[i] || dir.protected {
                 continue;
             }
             if dir.dtype == ".git" {
@@ -516,17 +593,19 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                     let count = indices.len();
                     let group_size: u64 = indices.iter().map(|&i| app.dirs[i].size).sum();
                     let sel_count = indices.iter().filter(|&&i| app.selected[i]).count();
+                    let selectable = indices.iter().filter(|&&i| !app.dirs[i].protected).count();
                     let expanded = !app.collapsed.contains(key);
                     let arrow = if expanded { "▼" } else { "▶" };
 
-                    let check_icon = if sel_count == count {
+                    let all_sel = selectable > 0 && sel_count == selectable;
+                    let check_icon = if all_sel {
                         "✓"
                     } else if sel_count > 0 {
                         "~"
                     } else {
                         " "
                     };
-                    let check_color = if sel_count == count {
+                    let check_color = if all_sel {
                         Color::Green
                     } else if sel_count > 0 {
                         Color::Yellow
@@ -570,7 +649,13 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 ViewRow::Item { dir_idx } => {
                     let dir = &app.dirs[*dir_idx];
                     let sel = app.selected[*dir_idx];
-                    let check = if sel { "✓" } else { " " };
+                    let check = if dir.protected {
+                        "-"
+                    } else if sel {
+                        "✓"
+                    } else {
+                        " "
+                    };
                     let check_color = if sel { Color::Green } else { Color::DarkGray };
 
                     let bar_w = 12;
@@ -583,7 +668,13 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                         0.0
                     };
 
-                    let action = if dir.dtype == ".git" { "gc" } else { "rm" };
+                    let action = if dir.protected {
+                        "in use"
+                    } else if dir.dtype == ".git" {
+                        "gc"
+                    } else {
+                        "rm"
+                    };
 
                     let display_path = match app.group_mode {
                         GroupMode::ByType => dir.rel_path.clone(),
@@ -614,14 +705,24 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                             format!(" {:>5.1}%", pct),
                             Style::default().fg(Color::DarkGray),
                         ),
-                        Span::styled(format!(" {}", action), Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            format!(" {}", action),
+                            Style::default().fg(if dir.protected {
+                                Color::Red
+                            } else {
+                                Color::DarkGray
+                            }),
+                        ),
                     ];
 
-                    let style = if is_cursor {
+                    let mut style = if is_cursor {
                         Style::default().bg(Color::DarkGray)
                     } else {
                         Style::default()
                     };
+                    if dir.protected {
+                        style = style.fg(Color::DarkGray);
+                    }
                     lines.push(Line::from(spans).style(style));
                 }
             }
@@ -689,6 +790,8 @@ fn main() -> io::Result<()> {
         .nth(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap());
+    let root = root.canonicalize().unwrap_or(root);
+    let protected = protected_roots();
 
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
@@ -696,7 +799,7 @@ fn main() -> io::Result<()> {
 
     let (tx, rx) = mpsc::channel();
     let scan_root = root.clone();
-    thread::spawn(move || scan_bg(scan_root, tx));
+    thread::spawn(move || scan_bg(scan_root, protected, tx));
 
     let mut app = App::new(rx);
 
