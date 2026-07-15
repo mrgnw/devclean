@@ -28,6 +28,24 @@ struct DirInfo {
     protected: bool,
 }
 
+impl DirInfo {
+    fn selectable(&self) -> bool {
+        !self.protected || self.dtype == "target" || self.dtype == ".git"
+    }
+
+    fn action(&self) -> &'static str {
+        if self.dtype == ".git" {
+            "gc"
+        } else if self.protected && self.dtype == "target" {
+            "trim"
+        } else if self.protected {
+            "in use"
+        } else {
+            "rm"
+        }
+    }
+}
+
 fn protected_roots() -> Vec<PathBuf> {
     let home = env::var("HOME").unwrap_or_default();
     let config = PathBuf::from(&home).join(".config/kagaya/projects.toml");
@@ -91,6 +109,26 @@ autostart = true
         assert!(roots.iter().any(|r| hit.starts_with(r)));
         let miss = PathBuf::from("/Users/m/dev/drover-old/target");
         assert!(!roots.iter().any(|r| miss.starts_with(r)));
+    }
+
+    #[test]
+    fn protected_dirs_trim_or_lock() {
+        let dir = |dtype: &str, protected: bool| DirInfo {
+            path: PathBuf::new(),
+            rel_path: String::new(),
+            size: 0,
+            dtype: dtype.into(),
+            protected,
+        };
+
+        assert_eq!(dir("target", true).action(), "trim");
+        assert!(dir("target", true).selectable());
+        assert_eq!(dir("target", false).action(), "rm");
+        assert_eq!(dir(".git", true).action(), "gc");
+        assert!(dir(".git", true).selectable());
+        assert_eq!(dir("node_modules", true).action(), "in use");
+        assert!(!dir("node_modules", true).selectable());
+        assert_eq!(dir("node_modules", false).action(), "rm");
     }
 }
 
@@ -229,6 +267,17 @@ fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
     }
 
     let _ = tx.send(ScanMsg::Done);
+}
+
+// ponytail: one retry — Finder can drop a .DS_Store into the tree mid-delete
+fn remove_tree(path: &Path) -> io::Result<()> {
+    fs::remove_dir_all(path).or_else(|e| {
+        if path.exists() {
+            fs::remove_dir_all(path)
+        } else {
+            Err(e)
+        }
+    })
 }
 
 fn top_folder(rel_path: &str) -> &str {
@@ -385,7 +434,7 @@ impl App {
     fn toggle_at_cursor(&mut self) {
         match self.view_rows.get(self.cursor).cloned() {
             Some(ViewRow::Item { dir_idx }) => {
-                if !self.dirs[dir_idx].protected {
+                if self.dirs[dir_idx].selectable() {
                     self.selected[dir_idx] = !self.selected[dir_idx];
                 }
             }
@@ -393,7 +442,7 @@ impl App {
                 let indices: Vec<usize> = self
                     .group_indices(key)
                     .into_iter()
-                    .filter(|&i| !self.dirs[i].protected)
+                    .filter(|&i| self.dirs[i].selectable())
                     .collect();
                 let all_sel = !indices.is_empty() && indices.iter().all(|&i| self.selected[i]);
                 let new_val = !all_sel;
@@ -461,7 +510,7 @@ impl App {
 
     fn select_all(&mut self) {
         for (i, dir) in self.dirs.iter().enumerate() {
-            self.selected[i] = !dir.protected;
+            self.selected[i] = dir.selectable();
         }
     }
 
@@ -472,10 +521,28 @@ impl App {
     fn delete_selected(&mut self) {
         self.phase = Phase::Deleting;
         for (i, dir) in self.dirs.iter().enumerate() {
-            if !self.selected[i] || dir.protected {
+            if !self.selected[i] || !dir.selectable() {
                 continue;
             }
-            if dir.dtype == ".git" {
+            if dir.protected && dir.dtype == "target" {
+                let result = remove_tree(&dir.path.join("debug"));
+                let new_size = dir_size(&dir.path);
+                self.total_freed += dir.size.saturating_sub(new_size);
+                match result {
+                    Ok(_) => {
+                        self.results
+                            .push((format!("Trimmed {} (kept release)", dir.rel_path), true));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        self.results
+                            .push((format!("{}: no debug build to trim", dir.rel_path), true));
+                    }
+                    Err(e) => {
+                        self.results
+                            .push((format!("{}: {}", dir.rel_path, e), false));
+                    }
+                }
+            } else if dir.dtype == ".git" {
                 match Command::new("git")
                     .args(["gc", "--aggressive", "--prune"])
                     .current_dir(dir.path.parent().unwrap_or(&dir.path))
@@ -493,7 +560,7 @@ impl App {
                     }
                 }
             } else {
-                match fs::remove_dir_all(&dir.path) {
+                match remove_tree(&dir.path) {
                     Ok(_) => {
                         self.total_freed += dir.size;
                         self.results
@@ -593,7 +660,10 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                     let count = indices.len();
                     let group_size: u64 = indices.iter().map(|&i| app.dirs[i].size).sum();
                     let sel_count = indices.iter().filter(|&&i| app.selected[i]).count();
-                    let selectable = indices.iter().filter(|&&i| !app.dirs[i].protected).count();
+                    let selectable = indices
+                        .iter()
+                        .filter(|&&i| app.dirs[i].selectable())
+                        .count();
                     let expanded = !app.collapsed.contains(key);
                     let arrow = if expanded { "▼" } else { "▶" };
 
@@ -649,7 +719,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 ViewRow::Item { dir_idx } => {
                     let dir = &app.dirs[*dir_idx];
                     let sel = app.selected[*dir_idx];
-                    let check = if dir.protected {
+                    let check = if !dir.selectable() {
                         "-"
                     } else if sel {
                         "✓"
@@ -668,13 +738,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                         0.0
                     };
 
-                    let action = if dir.protected {
-                        "in use"
-                    } else if dir.dtype == ".git" {
-                        "gc"
-                    } else {
-                        "rm"
-                    };
+                    let action = dir.action();
 
                     let display_path = match app.group_mode {
                         GroupMode::ByType => dir.rel_path.clone(),
@@ -707,7 +771,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                         ),
                         Span::styled(
                             format!(" {}", action),
-                            Style::default().fg(if dir.protected {
+                            Style::default().fg(if action == "in use" {
                                 Color::Red
                             } else {
                                 Color::DarkGray
@@ -720,7 +784,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                     } else {
                         Style::default()
                     };
-                    if dir.protected {
+                    if !dir.selectable() {
                         style = style.fg(Color::DarkGray);
                     }
                     lines.push(Line::from(spans).style(style));
