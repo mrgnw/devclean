@@ -16,7 +16,7 @@ use crossterm::{
 };
 use ratatui::{prelude::*, widgets::*};
 
-const TARGET_DIRS: &[&str] = &["node_modules", ".venv", "target", ".git", "docker"];
+const TARGET_DIRS: &[&str] = &["node_modules", ".venv", ".git", "docker"];
 const MIN_SIZE_MB: u64 = 50;
 
 #[derive(Clone)]
@@ -30,14 +30,12 @@ struct DirInfo {
 
 impl DirInfo {
     fn selectable(&self) -> bool {
-        !self.protected || self.dtype == "target" || self.dtype == ".git"
+        !self.protected || self.dtype == ".git"
     }
 
     fn action(&self) -> &'static str {
         if self.dtype == ".git" {
             "gc"
-        } else if self.protected && self.dtype == "target" {
-            "trim"
         } else if self.protected {
             "in use"
         } else {
@@ -112,7 +110,7 @@ autostart = true
     }
 
     #[test]
-    fn protected_dirs_trim_or_lock() {
+    fn protected_dirs_lock_unless_git() {
         let dir = |dtype: &str, protected: bool| DirInfo {
             path: PathBuf::new(),
             rel_path: String::new(),
@@ -121,9 +119,6 @@ autostart = true
             protected,
         };
 
-        assert_eq!(dir("target", true).action(), "trim");
-        assert!(dir("target", true).selectable());
-        assert_eq!(dir("target", false).action(), "rm");
         assert_eq!(dir(".git", true).action(), "gc");
         assert!(dir(".git", true).selectable());
         assert_eq!(dir("node_modules", true).action(), "in use");
@@ -135,6 +130,7 @@ autostart = true
 enum ScanMsg {
     Scanning(String),
     Found(DirInfo),
+    Tool(String, bool),
     Done,
 }
 
@@ -223,7 +219,40 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
+fn run_tool(label: &str, cmd: &mut Command, tx: &mpsc::Sender<ScanMsg>) {
+    let _ = tx.send(ScanMsg::Scanning(format!("running {label}...")));
+    let msg = match cmd.output() {
+        Ok(o) if o.status.success() => (format!("{label}: done"), true),
+        Ok(o) => (
+            format!(
+                "{label}: {}",
+                String::from_utf8_lossy(&o.stderr)
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("failed")
+            ),
+            false,
+        ),
+        Err(e) => (format!("{label}: {e}"), false),
+    };
+    let _ = tx.send(ScanMsg::Tool(msg.0, msg.1));
+}
+
 fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
+    run_tool(
+        "cargo-sweep",
+        Command::new("cargo-sweep")
+            .args(["sweep", "--recursive", "--time", "10"])
+            .arg(&root),
+        &tx,
+    );
+    run_tool(
+        "pnpm store prune",
+        Command::new("pnpm").args(["store", "prune"]),
+        &tx,
+    );
+
     let targets: HashSet<&str> = TARGET_DIRS.iter().copied().collect();
     let mut stack = vec![root.clone()];
 
@@ -287,7 +316,6 @@ fn top_folder(rel_path: &str) -> &str {
 fn type_color(dtype: &str) -> Color {
     match dtype {
         "node_modules" => Color::Green,
-        "target" => Color::Yellow,
         ".venv" => Color::Blue,
         ".git" => Color::Magenta,
         "docker" => Color::Cyan,
@@ -373,6 +401,9 @@ impl App {
                     self.dirs.push(dir);
                     self.selected.push(false);
                     need_rebuild = true;
+                }
+                Ok(ScanMsg::Tool(msg, ok)) => {
+                    self.results.push((msg, ok));
                 }
                 Ok(ScanMsg::Done) => {
                     finished = true;
@@ -524,25 +555,7 @@ impl App {
             if !self.selected[i] || !dir.selectable() {
                 continue;
             }
-            if dir.protected && dir.dtype == "target" {
-                let result = remove_tree(&dir.path.join("debug"));
-                let new_size = dir_size(&dir.path);
-                self.total_freed += dir.size.saturating_sub(new_size);
-                match result {
-                    Ok(_) => {
-                        self.results
-                            .push((format!("Trimmed {} (kept release)", dir.rel_path), true));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        self.results
-                            .push((format!("{}: no debug build to trim", dir.rel_path), true));
-                    }
-                    Err(e) => {
-                        self.results
-                            .push((format!("{}: {}", dir.rel_path, e), false));
-                    }
-                }
-            } else if dir.dtype == ".git" {
+            if dir.dtype == ".git" {
                 match Command::new("git")
                     .args(["gc", "--aggressive", "--prune"])
                     .current_dir(dir.path.parent().unwrap_or(&dir.path))
