@@ -247,12 +247,6 @@ fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
             .arg(&root),
         &tx,
     );
-    run_tool(
-        "pnpm store prune",
-        Command::new("pnpm").args(["store", "prune"]),
-        &tx,
-    );
-
     let targets: HashSet<&str> = TARGET_DIRS.iter().copied().collect();
     let mut stack = vec![root.clone()];
 
@@ -586,7 +580,42 @@ impl App {
                 }
             }
         }
+        // pnpm store prune only frees packages no project references — it has to run
+        // after node_modules are gone, not before.
+        if self
+            .results
+            .iter()
+            .any(|(msg, ok)| *ok && msg.contains("node_modules"))
+        {
+            self.prune_pnpm_store();
+        }
         self.phase = Phase::Done;
+    }
+
+    fn prune_pnpm_store(&mut self) {
+        let msg = match Command::new("pnpm").args(["store", "prune"]).output() {
+            Ok(o) if o.status.success() => {
+                let out = String::from_utf8_lossy(&o.stdout).into_owned();
+                let removed = out.lines().rev().find(|l| l.contains("Removed"));
+                (
+                    format!("pnpm store prune: {}", removed.unwrap_or("done").trim()),
+                    true,
+                )
+            }
+            Ok(o) => (
+                format!(
+                    "pnpm store prune: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                        .trim()
+                        .lines()
+                        .next()
+                        .unwrap_or("failed")
+                ),
+                false,
+            ),
+            Err(e) => (format!("pnpm store prune: {e}"), false),
+        };
+        self.results.push(msg);
     }
 }
 
