@@ -19,6 +19,15 @@ use ratatui::{prelude::*, widgets::*};
 const TARGET_DIRS: &[&str] = &["node_modules", ".venv", ".git", "docker"];
 const MIN_SIZE_MB: u64 = 50;
 
+// Home-relative caches outside the scan root. cargo's own GC (`[cache]
+// auto-clean-frequency`) is nightly-only, so build-dir grows unbounded on stable.
+const GLOBAL_CACHES: &[&str] = &[
+    ".cargo/build",
+    ".cargo/registry/cache",
+    ".cargo/registry/src",
+    "Library/Caches/Mozilla.sccache",
+];
+
 #[derive(Clone)]
 struct DirInfo {
     path: PathBuf,
@@ -77,6 +86,27 @@ fn parse_roots(text: &str, home: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_caches_are_home_relative_and_deletable() {
+        for rel in GLOBAL_CACHES {
+            assert!(!rel.starts_with('/'), "{rel} must be home-relative");
+        }
+
+        let (tx, rx) = mpsc::channel();
+        scan_global_caches(&tx);
+        drop(tx);
+
+        let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+        for msg in rx {
+            let ScanMsg::Found(dir) = msg else { continue };
+            assert_eq!(dir.dtype, "cache");
+            assert_eq!(dir.action(), "rm");
+            assert!(dir.selectable());
+            assert!(dir.path.starts_with(&home));
+            assert!(dir.size >= MIN_SIZE_MB * 1024 * 1024);
+        }
+    }
 
     #[test]
     fn parse_roots_covers_kagaya_forms() {
@@ -239,7 +269,29 @@ fn run_tool(label: &str, cmd: &mut Command, tx: &mpsc::Sender<ScanMsg>) {
     let _ = tx.send(ScanMsg::Tool(msg.0, msg.1));
 }
 
+fn scan_global_caches(tx: &mpsc::Sender<ScanMsg>) {
+    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+    for rel in GLOBAL_CACHES {
+        let path = home.join(rel);
+        if !path.is_dir() {
+            continue;
+        }
+        let _ = tx.send(ScanMsg::Scanning(path.display().to_string()));
+        let size = dir_size(&path);
+        if size >= MIN_SIZE_MB * 1024 * 1024 {
+            let _ = tx.send(ScanMsg::Found(DirInfo {
+                path,
+                rel_path: format!("~/{rel}"),
+                size,
+                dtype: "cache".into(),
+                protected: false,
+            }));
+        }
+    }
+}
+
 fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
+    scan_global_caches(&tx);
     run_tool(
         "cargo-sweep",
         Command::new("cargo-sweep")
@@ -313,6 +365,7 @@ fn type_color(dtype: &str) -> Color {
         ".venv" => Color::Blue,
         ".git" => Color::Magenta,
         "docker" => Color::Cyan,
+        "cache" => Color::Yellow,
         _ => Color::White,
     }
 }
