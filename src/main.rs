@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytesize::ByteSize;
 use crossterm::{
@@ -27,6 +27,10 @@ const GLOBAL_CACHES: &[&str] = &[
     ".cargo/registry/src",
     "Library/Caches/Mozilla.sccache",
 ];
+
+// Only sccache and the Go build cache evict themselves. cargo, uv and pnpm all grow
+// forever, so `--prune` gives them the LRU ceiling they don't ship with.
+const STALE_DAYS: u64 = 14;
 
 #[derive(Clone)]
 struct DirInfo {
@@ -86,6 +90,40 @@ fn parse_roots(text: &str, home: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_drops_only_idle_build_dirs() {
+        let root = env::temp_dir().join(format!("devclean-prune-{}", std::process::id()));
+        let stale = root.join("aa");
+        let active = root.join("bb");
+        fs::create_dir_all(stale.join("debug")).unwrap();
+        fs::create_dir_all(active.join("debug")).unwrap();
+        fs::write(stale.join("debug/lib.rlib"), vec![0u8; 4096]).unwrap();
+        fs::write(active.join("debug/lib.rlib"), vec![0u8; 4096]).unwrap();
+
+        // Both dirs were just written, so nothing is idle yet at any positive threshold.
+        let (freed, count) = prune_stale_build_dirs(&root, 1);
+        assert_eq!((freed, count), (0, 0));
+        assert!(stale.is_dir() && active.is_dir());
+
+        // A zero-day threshold makes everything idle — proves removal actually fires.
+        let (freed, count) = prune_stale_build_dirs(&root, 0);
+        assert_eq!(count, 2);
+        assert!(freed >= 8192, "expected both trees counted, got {freed}");
+        assert!(!stale.exists() && !active.exists());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn newest_mtime_sees_child_writes() {
+        let root = env::temp_dir().join(format!("devclean-mtime-{}", std::process::id()));
+        fs::create_dir_all(root.join("debug")).unwrap();
+        let dir_only = fs::metadata(&root).unwrap().modified().unwrap();
+        fs::write(root.join("debug/fresh"), b"x").unwrap();
+        assert!(newest_mtime(&root) >= dir_only);
+        fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn global_caches_are_home_relative_and_deletable() {
@@ -953,9 +991,91 @@ fn draw_done(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(footer, chunks[2]);
 }
 
+// A build-dir's own mtime doesn't move when cargo only rewrites files inside debug/,
+// so an active workspace can look stale. Take the newest of the dir and its children.
+fn newest_mtime(path: &Path) -> SystemTime {
+    let own = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let children = fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok());
+    own.into_iter()
+        .chain(children)
+        .max()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+// Each child of ~/.cargo/build is one workspace, keyed by path hash — so every worktree
+// of a repo gets its own. Dropping a stale one costs a rebuild that sccache mostly serves.
+fn prune_stale_build_dirs(build_root: &Path, days: u64) -> (u64, usize) {
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
+        return (0, 0);
+    };
+    let Ok(entries) = fs::read_dir(build_root) else {
+        return (0, 0);
+    };
+
+    let mut freed = 0;
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() || newest_mtime(&path) >= cutoff {
+            continue;
+        }
+        let size = dir_size(&path);
+        if remove_tree(&path).is_ok() {
+            freed += size;
+            count += 1;
+        }
+    }
+    (freed, count)
+}
+
+fn prune(days: u64) -> io::Result<()> {
+    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+    let (freed, count) = prune_stale_build_dirs(&home.join(".cargo/build"), days);
+    println!(
+        "cargo build-dir: {count} workspaces idle >{days}d, {} freed",
+        ByteSize(freed)
+    );
+
+    for (bin, args) in [("uv", ["cache", "prune"]), ("pnpm", ["store", "prune"])] {
+        match Command::new(bin).args(args).output() {
+            Ok(o) if o.status.success() => {
+                let out = String::from_utf8_lossy(&o.stdout).into_owned();
+                let last = out.lines().rev().find(|l| l.contains("Removed"));
+                println!(
+                    "{bin} {}: {}",
+                    args.join(" "),
+                    last.unwrap_or("done").trim()
+                );
+            }
+            Ok(o) => println!(
+                "{bin}: {}",
+                String::from_utf8_lossy(&o.stderr)
+                    .lines()
+                    .next()
+                    .unwrap_or("failed")
+            ),
+            Err(e) => println!("{bin}: {e}"),
+        }
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
-    let root = env::args()
-        .nth(1)
+    let mut args = env::args().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some("--prune") {
+        let days = args
+            .next()
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(STALE_DAYS);
+        return prune(days);
+    }
+
+    let root = first
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap());
     let root = root.canonicalize().unwrap_or(root);
