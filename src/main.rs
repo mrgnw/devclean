@@ -545,6 +545,7 @@ impl App {
 
     fn delete_selected(&mut self) {
         self.phase = Phase::Deleting;
+        let mut deleted: HashSet<String> = HashSet::new();
         for (i, dir) in self.dirs.iter().enumerate() {
             if !self.selected[i] || !dir.selectable() {
                 continue;
@@ -569,6 +570,7 @@ impl App {
             } else {
                 match remove_tree(&dir.path) {
                     Ok(_) => {
+                        deleted.insert(dir.dtype.clone());
                         self.total_freed += dir.size;
                         self.results
                             .push((format!("Deleted {}", dir.rel_path), true));
@@ -580,31 +582,38 @@ impl App {
                 }
             }
         }
-        // pnpm store prune only frees packages no project references — it has to run
-        // after node_modules are gone, not before.
-        if self
-            .results
-            .iter()
-            .any(|(msg, ok)| *ok && msg.contains("node_modules"))
-        {
-            self.prune_pnpm_store();
+        // These prunes only free packages nothing links to, so they have to run after
+        // the dirs are gone, not before.
+        if deleted.contains("node_modules") {
+            self.run_prune(
+                "pnpm store prune",
+                &mut Command::new("pnpm"),
+                &["store", "prune"],
+            );
+        }
+        if deleted.contains(".venv") {
+            self.run_prune(
+                "uv cache prune",
+                &mut Command::new("uv"),
+                &["cache", "prune"],
+            );
         }
         self.phase = Phase::Done;
     }
 
-    fn prune_pnpm_store(&mut self) {
-        let msg = match Command::new("pnpm").args(["store", "prune"]).output() {
+    fn run_prune(&mut self, label: &str, cmd: &mut Command, args: &[&str]) {
+        let msg = match cmd.args(args).output() {
             Ok(o) if o.status.success() => {
                 let out = String::from_utf8_lossy(&o.stdout).into_owned();
                 let removed = out.lines().rev().find(|l| l.contains("Removed"));
                 (
-                    format!("pnpm store prune: {}", removed.unwrap_or("done").trim()),
+                    format!("{label}: {}", removed.unwrap_or("done").trim()),
                     true,
                 )
             }
             Ok(o) => (
                 format!(
-                    "pnpm store prune: {}",
+                    "{label}: {}",
                     String::from_utf8_lossy(&o.stderr)
                         .trim()
                         .lines()
@@ -613,7 +622,7 @@ impl App {
                 ),
                 false,
             ),
-            Err(e) => (format!("pnpm store prune: {e}"), false),
+            Err(e) => (format!("{label}: {e}"), false),
         };
         self.results.push(msg);
     }
