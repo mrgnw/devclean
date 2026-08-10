@@ -178,6 +178,24 @@ autostart = true
     }
 
     #[test]
+    fn sweep_skips_protected_subtrees() {
+        let root = env::temp_dir().join(format!("devclean-sweep-{}", std::process::id()));
+        fs::create_dir_all(root.join("free")).unwrap();
+        fs::create_dir_all(root.join("mixed/protected")).unwrap();
+        fs::create_dir_all(root.join("mixed/other")).unwrap();
+
+        let protected = vec![root.join("mixed/protected")];
+        let mut dirs = sweep_dirs(&root, &protected);
+        dirs.sort();
+        assert_eq!(dirs, vec![root.join("free"), root.join("mixed/other")]);
+
+        assert!(sweep_dirs(&root.join("mixed/protected"), &protected).is_empty());
+        assert_eq!(sweep_dirs(&root, &[]), vec![root.clone()]);
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn protected_dirs_lock_unless_git() {
         let dir = |dtype: &str, protected: bool| DirInfo {
             path: PathBuf::new(),
@@ -328,15 +346,39 @@ fn scan_global_caches(tx: &mpsc::Sender<ScanMsg>) {
     }
 }
 
+// cargo-sweep trims by artifact age, so a long-running service's release binary
+// looks stale while the service is still using it. Never descend into protected roots.
+fn sweep_dirs(root: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
+    if protected.iter().any(|p| p == root) {
+        return Vec::new();
+    }
+    if !protected.iter().any(|p| p.starts_with(root)) {
+        return vec![root.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() && !name.to_str().unwrap_or("").starts_with('.') {
+                out.extend(sweep_dirs(&path, protected));
+            }
+        }
+    }
+    out
+}
+
 fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
     scan_global_caches(&tx);
-    run_tool(
-        "cargo-sweep",
-        Command::new("cargo-sweep")
-            .args(["sweep", "--recursive", "--time", "10"])
-            .arg(&root),
-        &tx,
-    );
+    for dir in sweep_dirs(&root, &protected) {
+        run_tool(
+            "cargo-sweep",
+            Command::new("cargo-sweep")
+                .args(["sweep", "--recursive", "--time", "10"])
+                .arg(&dir),
+            &tx,
+        );
+    }
     let targets: HashSet<&str> = TARGET_DIRS.iter().copied().collect();
     let mut stack = vec![root.clone()];
 
