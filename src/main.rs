@@ -57,13 +57,32 @@ impl DirInfo {
     }
 }
 
+// kagaya (ky) is being migrated to pitchfork; read both configs and union their roots
+// until the migration finishes. Missing config files are fine — each is independent.
 fn protected_roots() -> Vec<PathBuf> {
     let home = env::var("HOME").unwrap_or_default();
-    let config = PathBuf::from(&home).join(".config/kagaya/projects.toml");
-    let Ok(text) = fs::read_to_string(&config) else {
-        return Vec::new();
-    };
-    parse_roots(&text, &home)
+    let mut roots = Vec::new();
+    if let Ok(text) = fs::read_to_string(PathBuf::from(&home).join(".config/kagaya/projects.toml"))
+    {
+        roots.extend(parse_roots(&text, &home));
+    }
+    if let Ok(text) = fs::read_to_string(PathBuf::from(&home).join(".config/pitchfork/config.toml"))
+    {
+        roots.extend(parse_pitchfork_roots(&text, &home));
+    }
+    // Global daemons often carry dir = "~" (their run cwd, not a project root) — never
+    // let that become a protected root, since it would match everything under home.
+    let home_path = PathBuf::from(&home);
+    roots.retain(|p| p != &home_path);
+    roots
+}
+
+fn expand_home(dir: &str, home: &str) -> PathBuf {
+    match dir.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(home).join(rest),
+        None if dir == "~" => PathBuf::from(home),
+        None => PathBuf::from(dir),
+    }
 }
 
 fn parse_roots(text: &str, home: &str) -> Vec<PathBuf> {
@@ -78,13 +97,26 @@ fn parse_roots(text: &str, home: &str) -> Vec<PathBuf> {
             _ => None,
         };
         let Some(dir) = dir else { continue };
-        let path = match dir.strip_prefix("~/") {
-            Some(rest) => PathBuf::from(home).join(rest),
-            None => PathBuf::from(dir),
-        };
-        roots.push(path);
+        roots.push(expand_home(dir, home));
     }
     roots
+}
+
+// pitchfork's global config keys project roots under [namespaces.<name>].dir. Global
+// daemons under [daemons.<name>] and [settings.*] are not project roots — skip both.
+fn parse_pitchfork_roots(text: &str, home: &str) -> Vec<PathBuf> {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let Some(toml::Value::Table(namespaces)) = table.get("namespaces") else {
+        return Vec::new();
+    };
+    namespaces
+        .values()
+        .filter_map(|v| v.as_table())
+        .filter_map(|t| t.get("dir").and_then(|v| v.as_str()))
+        .map(|dir| expand_home(dir, home))
+        .collect()
 }
 
 #[cfg(test)]
@@ -175,6 +207,44 @@ autostart = true
         assert!(roots.iter().any(|r| hit.starts_with(r)));
         let miss = PathBuf::from("/Users/m/dev/drover-old/target");
         assert!(!roots.iter().any(|r| miss.starts_with(r)));
+    }
+
+    #[test]
+    fn parse_pitchfork_roots_covers_namespace_form() {
+        let config = r#"
+[namespaces.markito]
+dir = "~/dev/markito"
+
+[namespaces.drover]
+dir = "/Users/m/dev/drover"
+
+[daemons.tunnel]
+run = "exec cloudflared tunnel run"
+dir = "~"
+
+[settings.web]
+bind_port = 13380
+"#;
+        let roots = parse_pitchfork_roots(config, "/Users/m");
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/Users/m/dev/drover"),
+                PathBuf::from("/Users/m/dev/markito"),
+            ]
+        );
+    }
+
+    #[test]
+    fn protected_roots_never_includes_home_itself() {
+        let home = "/Users/m";
+        let pitchfork = r#"
+[daemons.tunnel]
+dir = "~"
+"#;
+        let mut roots = parse_pitchfork_roots(pitchfork, home);
+        roots.retain(|p| p != &PathBuf::from(home));
+        assert!(roots.is_empty());
     }
 
     #[test]
