@@ -134,17 +134,95 @@ mod tests {
         fs::write(active.join("debug/lib.rlib"), vec![0u8; 4096]).unwrap();
 
         // Both dirs were just written, so nothing is idle yet at any positive threshold.
-        let (freed, count) = prune_stale_build_dirs(&root, 1);
-        assert_eq!((freed, count), (0, 0));
+        let p = prune_stale_build_dirs(&root, &root, 1);
+        assert_eq!((p.freed, p.gone, p.idle), (0, 0, 0));
         assert!(stale.is_dir() && active.is_dir());
 
         // A zero-day threshold makes everything idle — proves removal actually fires.
-        let (freed, count) = prune_stale_build_dirs(&root, 0);
-        assert_eq!(count, 2);
-        assert!(freed >= 8192, "expected both trees counted, got {freed}");
+        let p = prune_stale_build_dirs(&root, &root, 0);
+        assert_eq!((p.gone, p.idle), (0, 2));
+        assert!(
+            p.freed >= 8192,
+            "expected both trees counted, got {}",
+            p.freed
+        );
         assert!(!stale.exists() && !active.exists());
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    // Layout: `<root>/ab/<hash>/<profile>/.fingerprint/<crate>/dep-lib-<crate>` listing the
+    // crate's source files. A dir whose sources are all gone is pruned at any threshold;
+    // one whose sources exist is kept while active.
+    fn fake_build_dir(root: &Path, hash: &str, source: &Path) -> PathBuf {
+        let dir = root.join("ab").join(hash);
+        let fp = dir.join("release/.fingerprint/app-0123");
+        fs::create_dir_all(&fp).unwrap();
+        fs::write(
+            dir.join("CACHEDIR.TAG"),
+            b"Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        let dep = format!(
+            "\0{}\0{}\0",
+            source.join("src/main.rs").display(),
+            source.join("src/lib.rs").display()
+        );
+        fs::write(fp.join("dep-lib-app"), dep).unwrap();
+        fs::write(dir.join("release/lib.rlib"), vec![0u8; 4096]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn prune_drops_build_dirs_of_deleted_workspaces() {
+        let home = env::temp_dir().join(format!("devclean-gone-{}", std::process::id()));
+        let root = home.join("cache/cargo-build");
+        let live_ws = home.join("dev/live");
+        fs::create_dir_all(live_ws.join("src")).unwrap();
+        fs::write(live_ws.join("src/main.rs"), b"fn main() {}").unwrap();
+        let live = fake_build_dir(&root, "1111", &live_ws);
+        let gone = fake_build_dir(&root, "2222", &home.join("dev/deleted-worktree"));
+        let registry_only = fake_build_dir(&root, "3333", &home.join(".cargo/registry/src/x"));
+
+        assert_eq!(workspace_build_dirs(&root).len(), 3);
+        assert!(!workspace_gone(&live, &home));
+        assert!(workspace_gone(&gone, &home));
+        assert!(
+            !workspace_gone(&registry_only, &home),
+            "no workspace paths found means unknown, not gone"
+        );
+
+        let p = prune_stale_build_dirs(&root, &home, 1000);
+        assert_eq!((p.gone, p.idle), (1, 0));
+        assert!(!gone.exists() && live.exists() && registry_only.exists());
+
+        fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn configured_build_root_reads_cargo_config() {
+        let home = env::temp_dir().join(format!("devclean-cfg-{}", std::process::id()));
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        assert_eq!(configured_build_root(&home), home.join(".cargo/build"));
+
+        fs::write(
+            home.join(".cargo/config.toml"),
+            "[build]\nbuild-dir = \"/Volumes/wd/cache/cargo-build/{workspace-path-hash}\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            configured_build_root(&home),
+            PathBuf::from("/Volumes/wd/cache/cargo-build")
+        );
+
+        fs::write(
+            home.join(".cargo/config.toml"),
+            "[build]\nbuild-dir = \"{cargo-cache-home}/build/{workspace-path-hash}\"\n",
+        )
+        .unwrap();
+        assert_eq!(configured_build_root(&home), home.join(".cargo/build"));
+
+        fs::remove_dir_all(&home).ok();
     }
 
     #[test]
@@ -168,12 +246,13 @@ mod tests {
         drop(tx);
 
         let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+        let build_root = configured_build_root(&home);
         for msg in rx {
             let ScanMsg::Found(dir) = msg else { continue };
             assert_eq!(dir.dtype, "cache");
             assert_eq!(dir.action(), "rm");
             assert!(dir.selectable());
-            assert!(dir.path.starts_with(&home));
+            assert!(dir.path.starts_with(&home) || dir.path == build_root);
             assert!(dir.size >= MIN_SIZE_MB * 1024 * 1024);
         }
     }
@@ -397,8 +476,15 @@ fn run_tool(label: &str, cmd: &mut Command, tx: &mpsc::Sender<ScanMsg>) {
 
 fn scan_global_caches(tx: &mpsc::Sender<ScanMsg>) {
     let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-    for rel in GLOBAL_CACHES {
-        let path = home.join(rel);
+    let build_root = configured_build_root(&home);
+    let caches = GLOBAL_CACHES
+        .iter()
+        .map(|rel| (home.join(rel), format!("~/{rel}")))
+        .chain(
+            (build_root != home.join(".cargo/build"))
+                .then(|| (build_root.clone(), build_root.display().to_string())),
+        );
+    for (path, rel_path) in caches {
         if !path.is_dir() {
             continue;
         }
@@ -407,7 +493,7 @@ fn scan_global_caches(tx: &mpsc::Sender<ScanMsg>) {
         if size >= MIN_SIZE_MB * 1024 * 1024 {
             let _ = tx.send(ScanMsg::Found(DirInfo {
                 path,
-                rel_path: format!("~/{rel}"),
+                rel_path,
                 size,
                 dtype: "cache".into(),
                 protected: false,
@@ -1104,52 +1190,195 @@ fn draw_done(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 // A build-dir's own mtime doesn't move when cargo only rewrites files inside debug/,
-// so an active workspace can look stale. Take the newest of the dir and its children.
+// so an active workspace can look stale. Take the newest of the dir, its children and
+// grandchildren (`release/.fingerprint`, `release/deps`), which cargo touches every build.
 fn newest_mtime(path: &Path) -> SystemTime {
-    let own = fs::metadata(path).and_then(|m| m.modified()).ok();
-    let children = fs::read_dir(path)
+    fn mtime(p: &Path) -> Option<SystemTime> {
+        fs::metadata(p).and_then(|m| m.modified()).ok()
+    }
+    let mut newest = mtime(path).unwrap_or(SystemTime::UNIX_EPOCH);
+    for child in fs::read_dir(path).into_iter().flatten().flatten() {
+        let child = child.path();
+        newest = newest.max(mtime(&child).unwrap_or(SystemTime::UNIX_EPOCH));
+        if child.is_dir() {
+            for grandchild in fs::read_dir(&child).into_iter().flatten().flatten() {
+                newest = newest.max(mtime(&grandchild.path()).unwrap_or(SystemTime::UNIX_EPOCH));
+            }
+        }
+    }
+    newest
+}
+
+// `[build] build-dir` in ~/.cargo/config.toml may redirect build artifacts to another disk.
+// Its template ends in `/{workspace-path-hash}`; the part before that is the root holding
+// one dir per workspace. Falls back to cargo's default, `~/.cargo/build`.
+fn configured_build_root(home: &Path) -> PathBuf {
+    let default = home.join(".cargo/build");
+    let Ok(text) = fs::read_to_string(home.join(".cargo/config.toml")) else {
+        return default;
+    };
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return default;
+    };
+    let Some(dir) = doc
+        .get("build")
+        .and_then(|b| b.get("build-dir"))
+        .and_then(|v| v.as_str())
+    else {
+        return default;
+    };
+    let dir = dir.replace("{cargo-cache-home}", &home.join(".cargo").to_string_lossy());
+    let root = dir.split("/{").next().unwrap_or(&dir);
+    PathBuf::from(root)
+}
+
+// One dir per workspace, keyed by path hash. cargo nests them as `ab/cdef…/` (two
+// levels); older layouts were flat. A workspace dir is one holding a profile dir.
+fn workspace_build_dirs(build_root: &Path) -> Vec<PathBuf> {
+    fn is_workspace(p: &Path) -> bool {
+        p.join("CACHEDIR.TAG").exists() || p.join("debug").is_dir() || p.join("release").is_dir()
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(build_root).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if is_workspace(&path) {
+            out.push(path);
+            continue;
+        }
+        for sub in fs::read_dir(&path).into_iter().flatten().flatten() {
+            let sub = sub.path();
+            if sub.is_dir() && is_workspace(&sub) {
+                out.push(sub);
+            }
+        }
+    }
+    out
+}
+
+// cargo's dep-info files (`<profile>/.fingerprint/*/dep-*`, `<profile>/deps/*.d`) list the
+// source files of every crate. Paths under `home` but outside the registry and toolchain
+// belong to the workspace itself. If none of those still exist, the worktree was deleted
+// and nothing will ever read this build dir again.
+const SOURCE_PATH_SAMPLES: usize = 32;
+
+fn workspace_gone(build_dir: &Path, home: &Path) -> bool {
+    let home_str = home.to_string_lossy();
+    let prefix = home_str.as_bytes();
+    let skip = [home.join(".cargo"), home.join(".rustup")];
+    let mut seen = HashSet::new();
+    let mut any_exists = false;
+    let profiles = fs::read_dir(build_dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| e.metadata().and_then(|m| m.modified()).ok());
-    own.into_iter()
-        .chain(children)
-        .max()
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir());
+    for profile in profiles {
+        let fingerprints = fs::read_dir(profile.join(".fingerprint"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .flat_map(|crate_dir| {
+                fs::read_dir(crate_dir.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("dep-"))
+            });
+        for file in fingerprints {
+            let Ok(bytes) = fs::read(&file) else { continue };
+            let mut at = 0;
+            while let Some(i) = find(&bytes[at..], prefix) {
+                let start = at + i;
+                let end = bytes[start..]
+                    .iter()
+                    .position(|b| matches!(b, b'\0' | b'\n' | b' ' | b':'))
+                    .map_or(bytes.len(), |n| start + n);
+                at = end;
+                let candidate =
+                    PathBuf::from(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+                if skip.iter().any(|s| candidate.starts_with(s)) || !seen.insert(candidate.clone())
+                {
+                    continue;
+                }
+                if candidate.exists() {
+                    any_exists = true;
+                }
+                if seen.len() >= SOURCE_PATH_SAMPLES || any_exists {
+                    return false;
+                }
+            }
+        }
+    }
+    !seen.is_empty() && !any_exists
 }
 
-// Each child of ~/.cargo/build is one workspace, keyed by path hash — so every worktree
-// of a repo gets its own. Dropping a stale one costs a rebuild that sccache mostly serves.
-fn prune_stale_build_dirs(build_root: &Path, days: u64) -> (u64, usize) {
-    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
-        return (0, 0);
-    };
-    let Ok(entries) = fs::read_dir(build_root) else {
-        return (0, 0);
-    };
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
 
-    let mut freed = 0;
-    let mut count = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() || newest_mtime(&path) >= cutoff {
+struct Pruned {
+    freed: u64,
+    gone: usize,
+    idle: usize,
+}
+
+// Every worktree of a repo gets its own build dir and keeps it after the worktree is
+// deleted, so "workspace gone" is the main rule; the idle threshold catches the rest.
+// Dropping one costs a rebuild that sccache mostly serves.
+fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
+    let mut pruned = Pruned {
+        freed: 0,
+        gone: 0,
+        idle: 0,
+    };
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
+        return pruned;
+    };
+    for path in workspace_build_dirs(build_root) {
+        let gone = workspace_gone(&path, home);
+        if !gone && newest_mtime(&path) >= cutoff {
             continue;
         }
         let size = dir_size(&path);
         if remove_tree(&path).is_ok() {
-            freed += size;
-            count += 1;
+            pruned.freed += size;
+            if gone {
+                pruned.gone += 1;
+            } else {
+                pruned.idle += 1;
+            }
+            if let Some(parent) = path.parent() {
+                if parent != build_root {
+                    fs::remove_dir(parent).ok();
+                }
+            }
         }
     }
-    (freed, count)
+    pruned
 }
 
 fn prune(days: u64) -> io::Result<()> {
     let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-    let (freed, count) = prune_stale_build_dirs(&home.join(".cargo/build"), days);
+    let root = configured_build_root(&home);
+    let pruned = prune_stale_build_dirs(&root, &home, days);
     println!(
-        "cargo build-dir: {count} workspaces idle >{days}d, {} freed",
-        ByteSize(freed)
+        "cargo build-dir {}: {} workspaces gone, {} idle >{days}d, {} freed",
+        root.display(),
+        pruned.gone,
+        pruned.idle,
+        ByteSize(pruned.freed)
     );
 
     for (bin, args) in [("uv", ["cache", "prune"]), ("pnpm", ["store", "prune"])] {
