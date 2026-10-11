@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,12 +135,12 @@ mod tests {
         fs::write(active.join("debug/lib.rlib"), vec![0u8; 4096]).unwrap();
 
         // Both dirs were just written, so nothing is idle yet at any positive threshold.
-        let p = prune_stale_build_dirs(&root, &root, 1);
+        let p = prune_stale_build_dirs(&root, &HashSet::new(), 1);
         assert_eq!((p.freed, p.gone, p.idle), (0, 0, 0));
         assert!(stale.is_dir() && active.is_dir());
 
         // A zero-day threshold makes everything idle — proves removal actually fires.
-        let p = prune_stale_build_dirs(&root, &root, 0);
+        let p = prune_stale_build_dirs(&root, &HashSet::new(), 0);
         assert_eq!((p.gone, p.idle), (0, 2));
         assert!(
             p.freed >= 8192,
@@ -151,53 +152,51 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
-    // Layout: `<root>/ab/<hash>/<profile>/.fingerprint/<crate>/dep-lib-<crate>` listing the
-    // crate's source files. A dir whose sources are all gone is pruned at any threshold;
-    // one whose sources exist is kept while active.
-    fn fake_build_dir(root: &Path, hash: &str, source: &Path) -> PathBuf {
-        let dir = root.join("ab").join(hash);
-        let fp = dir.join("release/.fingerprint/app-0123");
-        fs::create_dir_all(&fp).unwrap();
-        fs::write(
-            dir.join("CACHEDIR.TAG"),
-            b"Signature: 8a477f597d28d172789f06886806bc55",
-        )
-        .unwrap();
-        let dep = format!(
-            "\0{}\0{}\0",
-            source.join("src/main.rs").display(),
-            source.join("src/lib.rs").display()
-        );
-        fs::write(fp.join("dep-lib-app"), dep).unwrap();
-        fs::write(dir.join("release/lib.rlib"), vec![0u8; 4096]).unwrap();
-        dir
-    }
+    fn fake_build_dir(root: &Path, key: &str) -> PathBuf {
+		let dir = root.join(key);
+		fs::create_dir_all(dir.join("release")).unwrap();
+		fs::write(
+			dir.join("CACHEDIR.TAG"),
+			b"Signature: 8a477f597d28d172789f06886806bc55",
+		)
+		.unwrap();
+		fs::write(dir.join("release/lib.rlib"), vec![0u8; 4096]).unwrap();
+		dir
+	}
 
-    #[test]
-    fn prune_drops_build_dirs_of_deleted_workspaces() {
-        let home = env::temp_dir().join(format!("devclean-gone-{}", std::process::id()));
-        let root = home.join("cache/cargo-build");
-        let live_ws = home.join("dev/live");
-        fs::create_dir_all(live_ws.join("src")).unwrap();
-        fs::write(live_ws.join("src/main.rs"), b"fn main() {}").unwrap();
-        let live = fake_build_dir(&root, "1111", &live_ws);
-        let gone = fake_build_dir(&root, "2222", &home.join("dev/deleted-worktree"));
-        let registry_only = fake_build_dir(&root, "3333", &home.join(".cargo/registry/src/x"));
+	#[test]
+	fn workspace_hash_matches_cargo() {
+		// cargo 1.97's `{workspace-path-hash}` for this manifest path (observed on disk).
+		assert_eq!(
+			workspace_hash(Path::new("/Users/m/dev/enframe/src-tauri/Cargo.toml")),
+			"bf/0ba95789b4d32f"
+		);
+	}
 
-        assert_eq!(workspace_build_dirs(&root).len(), 3);
-        assert!(!workspace_gone(&live, &home));
-        assert!(workspace_gone(&gone, &home));
-        assert!(
-            !workspace_gone(&registry_only, &home),
-            "no workspace paths found means unknown, not gone"
-        );
+	#[test]
+	fn prune_drops_build_dirs_without_a_live_manifest() {
+		let home = env::temp_dir().join(format!("devclean-gone-{}", std::process::id()));
+		let root = home.join("cache/cargo-build");
+		let ws = home.join("dev/live");
+		fs::create_dir_all(&ws).unwrap();
+		fs::write(ws.join("Cargo.toml"), "[package]\nname = \"live\"\n").unwrap();
+		let key = workspace_hash(&ws.join("Cargo.toml"));
 
-        let p = prune_stale_build_dirs(&root, &home, 1000);
-        assert_eq!((p.gone, p.idle), (1, 0));
-        assert!(!gone.exists() && live.exists() && registry_only.exists());
+		let live_dir = fake_build_dir(&root, &key);
+		let gone_dir = fake_build_dir(&root, "ab/00000000000000");
+		let named = fake_build_dir(&root, "shared");
 
-        fs::remove_dir_all(&home).ok();
-    }
+		let live = live_workspace_hashes(&home, &[]);
+		assert!(live.contains(&key));
+		assert_eq!(workspace_build_dirs(&root).len(), 3);
+		assert_eq!(build_dir_key(&root, &named), None);
+
+		let p = prune_stale_build_dirs(&root, &live, 1000);
+		assert_eq!((p.gone, p.idle), (1, 0));
+		assert!(!gone_dir.exists() && live_dir.exists() && named.exists());
+
+		fs::remove_dir_all(&home).ok();
+	}
 
     #[test]
     fn configured_build_root_reads_cargo_config() {
@@ -581,14 +580,20 @@ fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
 }
 
 // ponytail: one retry — Finder can drop a .DS_Store into the tree mid-delete
+// Finder drops a `.DS_Store` into directories as they empty, which makes
+// `remove_dir_all` fail with ENOTEMPTY; retry a few times.
+const REMOVE_ATTEMPTS: usize = 5;
+
 fn remove_tree(path: &Path) -> io::Result<()> {
-    fs::remove_dir_all(path).or_else(|e| {
-        if path.exists() {
-            fs::remove_dir_all(path)
-        } else {
-            Err(e)
-        }
-    })
+	let mut last = Ok(());
+	for _ in 0..REMOVE_ATTEMPTS {
+		last = fs::remove_dir_all(path);
+		if last.is_ok() || !path.exists() {
+			return Ok(());
+		}
+		thread::sleep(Duration::from_millis(200));
+	}
+	last
 }
 
 fn top_folder(rel_path: &str) -> &str {
@@ -1258,128 +1263,130 @@ fn workspace_build_dirs(build_root: &Path) -> Vec<PathBuf> {
     out
 }
 
-// cargo's dep-info files (`<profile>/.fingerprint/*/dep-*`, `<profile>/deps/*.d`) list the
-// source files of every crate. Paths under `home` but outside the registry and toolchain
-// belong to the workspace itself. If none of those still exist, the worktree was deleted
-// and nothing will ever read this build dir again.
-const SOURCE_PATH_SAMPLES: usize = 32;
-
-fn workspace_gone(build_dir: &Path, home: &Path) -> bool {
-    let home_str = home.to_string_lossy();
-    let prefix = home_str.as_bytes();
-    let skip = [home.join(".cargo"), home.join(".rustup")];
-    let mut seen = HashSet::new();
-    let mut any_exists = false;
-    let profiles = fs::read_dir(build_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir());
-    for profile in profiles {
-        let fingerprints = fs::read_dir(profile.join(".fingerprint"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flat_map(|crate_dir| {
-                fs::read_dir(crate_dir.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-            })
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("dep-"))
-            });
-        for file in fingerprints {
-            let Ok(bytes) = fs::read(&file) else { continue };
-            let mut at = 0;
-            while let Some(i) = find(&bytes[at..], prefix) {
-                let start = at + i;
-                let end = bytes[start..]
-                    .iter()
-                    .position(|b| matches!(b, b'\0' | b'\n' | b' ' | b':'))
-                    .map_or(bytes.len(), |n| start + n);
-                at = end;
-                let candidate =
-                    PathBuf::from(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-                if skip.iter().any(|s| candidate.starts_with(s)) || !seen.insert(candidate.clone())
-                {
-                    continue;
-                }
-                if candidate.exists() {
-                    any_exists = true;
-                }
-                if seen.len() >= SOURCE_PATH_SAMPLES || any_exists {
-                    return false;
-                }
-            }
-        }
-    }
-    !seen.is_empty() && !any_exists
+// `{workspace-path-hash}` is cargo's `short_hash` of the canonical workspace manifest path:
+// StableSipHasher128 over the `Path`, low 64 bits, little-endian hex, split `ab/cdef…`.
+// Reproducing it maps every hash-named build dir back to the Cargo.toml it was built for.
+fn workspace_hash(manifest: &Path) -> String {
+	let real = fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
+	let mut hasher = rustc_stable_hash::StableSipHasher128::new();
+	real.hash(&mut hasher);
+	let hex: String = Hasher::finish(&hasher)
+		.to_le_bytes()
+		.iter()
+		.map(|b| format!("{b:02x}"))
+		.collect();
+	format!("{}/{}", &hex[..2], &hex[2..])
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+// Where workspaces live on this machine. A workspace built from anywhere else only costs
+// a rebuild when its dir is pruned.
+const WORKSPACE_ROOTS: &[&str] = &["dev", ".paseo/worktrees"];
+const WORKSPACE_SCAN_DEPTH: usize = 6;
+const WORKSPACE_SKIP_DIRS: &[&str] = &["node_modules", "target", ".venv", ".svelte-kit", "build"];
+
+fn live_workspace_hashes(home: &Path, extra_roots: &[PathBuf]) -> HashSet<String> {
+	let mut hashes = HashSet::new();
+	let roots = WORKSPACE_ROOTS
+		.iter()
+		.map(|r| home.join(r))
+		.chain(extra_roots.iter().cloned());
+	for root in roots {
+		collect_manifests(&root, WORKSPACE_SCAN_DEPTH, &mut hashes);
+	}
+	hashes
+}
+
+fn collect_manifests(dir: &Path, depth: usize, hashes: &mut HashSet<String>) {
+	let manifest = dir.join("Cargo.toml");
+	if manifest.is_file() {
+		hashes.insert(workspace_hash(&manifest));
+	}
+	if depth == 0 {
+		return;
+	}
+	for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+		let name = entry.file_name();
+		let name = name.to_string_lossy();
+		let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+		if !is_dir || name.starts_with('.') || WORKSPACE_SKIP_DIRS.contains(&name.as_ref()) {
+			continue;
+		}
+		collect_manifests(&entry.path(), depth - 1, hashes);
+	}
+}
+
+// A hash-named dir (`ab/cdef01234567890`) belongs to exactly one manifest path. If no
+// manifest on this machine hashes to it, the worktree is gone and nothing will read the
+// dir again. Named dirs (a repo-level `build-dir = …/<name>`) and legacy flat layouts
+// fall back to the idle rule.
+fn build_dir_key(build_root: &Path, dir: &Path) -> Option<String> {
+	let key = dir.strip_prefix(build_root).ok()?.to_string_lossy().into_owned();
+	let is_hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+	match key.split_once('/') {
+		Some((a, b)) if is_hex(a, 2) && is_hex(b, 14) => Some(key),
+		_ => None,
+	}
 }
 
 struct Pruned {
-    freed: u64,
-    gone: usize,
-    idle: usize,
+	freed: u64,
+	gone: usize,
+	idle: usize,
 }
 
 // Every worktree of a repo gets its own build dir and keeps it after the worktree is
-// deleted, so "workspace gone" is the main rule; the idle threshold catches the rest.
+// deleted, so "no live manifest" is the main rule; the idle threshold catches the rest.
 // Dropping one costs a rebuild that sccache mostly serves.
-fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
-    let mut pruned = Pruned {
-        freed: 0,
-        gone: 0,
-        idle: 0,
-    };
-    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
-        return pruned;
-    };
-    for path in workspace_build_dirs(build_root) {
-        let gone = workspace_gone(&path, home);
-        if !gone && newest_mtime(&path) >= cutoff {
-            continue;
-        }
-        let size = dir_size(&path);
-        if remove_tree(&path).is_ok() {
-            pruned.freed += size;
-            if gone {
-                pruned.gone += 1;
-            } else {
-                pruned.idle += 1;
-            }
-            if let Some(parent) = path.parent() {
-                if parent != build_root {
-                    fs::remove_dir(parent).ok();
-                }
-            }
-        }
-    }
-    pruned
+fn prune_stale_build_dirs(build_root: &Path, live: &HashSet<String>, days: u64) -> Pruned {
+	let mut pruned = Pruned {
+		freed: 0,
+		gone: 0,
+		idle: 0,
+	};
+	let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
+		return pruned;
+	};
+	for path in workspace_build_dirs(build_root) {
+		let gone = build_dir_key(build_root, &path).is_some_and(|k| !live.contains(&k));
+		if !gone && newest_mtime(&path) >= cutoff {
+			continue;
+		}
+		let size = dir_size(&path);
+		match remove_tree(&path) {
+			Ok(()) => {
+				pruned.freed += size;
+				if gone {
+					pruned.gone += 1;
+				} else {
+					pruned.idle += 1;
+				}
+				if let Some(parent) = path.parent() {
+					if parent != build_root {
+						fs::remove_dir(parent).ok();
+					}
+				}
+			}
+			Err(e) => println!("could not remove {}: {e}", path.display()),
+		}
+	}
+	pruned
 }
 
 fn prune(days: u64) -> io::Result<()> {
-    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-    let root = configured_build_root(&home);
-    let pruned = prune_stale_build_dirs(&root, &home, days);
-    println!(
-        "cargo build-dir {}: {} workspaces gone, {} idle >{days}d, {} freed",
-        root.display(),
-        pruned.gone,
-        pruned.idle,
-        ByteSize(pruned.freed)
-    );
+	let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+	let root = configured_build_root(&home);
+	let mut extra_roots = protected_roots();
+	extra_roots.push(PathBuf::from("/tmp"));
+	let live = live_workspace_hashes(&home, &extra_roots);
+	let pruned = prune_stale_build_dirs(&root, &live, days);
+	println!(
+		"cargo build-dir {}: {} live workspaces, {} dirs gone, {} idle >{days}d, {} freed",
+		root.display(),
+		live.len(),
+		pruned.gone,
+		pruned.idle,
+		ByteSize(pruned.freed)
+	);
 
     for (bin, args) in [("uv", ["cache", "prune"]), ("pnpm", ["store", "prune"])] {
         match Command::new(bin).args(args).output() {
