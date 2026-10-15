@@ -124,6 +124,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn polling_keeps_channel_open_between_scan_batches() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(rx);
+        app.poll_scan();
+        assert!(app.phase == Phase::Scanning);
+        assert!(app.scan_rx.is_some());
+
+        for i in 0..3 {
+            tx.send(ScanMsg::Found(DirInfo {
+                path: PathBuf::from(format!("project-{i}/node_modules")),
+                rel_path: format!("project-{i}/node_modules"),
+                size: 100_000_000,
+                dtype: "node_modules".into(),
+                protected: false,
+            }))
+            .unwrap();
+            app.poll_scan();
+            assert_eq!(app.dirs.len(), i + 1);
+            assert!(app.phase == Phase::Scanning);
+        }
+        tx.send(ScanMsg::Done).unwrap();
+        app.poll_scan();
+        assert!(app.phase == Phase::Selecting);
+        assert!(app.scan_rx.is_none());
+        assert_eq!(app.selected.len(), 3);
+    }
+
+    #[test]
+    fn polling_finishes_when_scan_sender_disconnects() {
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(rx);
+        tx.send(ScanMsg::Tool("scan warning".into(), false)).unwrap();
+        drop(tx);
+        app.poll_scan();
+        assert!(app.phase == Phase::Done);
+        assert!(app.scan_rx.is_none());
+        assert_eq!(app.results[0], ("scan warning".into(), false));
+    }
+
+    #[test]
     fn prune_drops_only_idle_build_dirs() {
         let root = env::temp_dir().join(format!("devclean-prune-{}", std::process::id()));
         let stale = root.join("aa");
@@ -692,13 +732,9 @@ impl App {
                     finished = true;
                     break;
                 }
-                Err(_) => {
-                    if matches!(
-                        self.scan_rx.as_ref().unwrap().try_recv(),
-                        Err(mpsc::TryRecvError::Disconnected)
-                    ) {
-                        finished = true;
-                    }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
                     break;
                 }
             }
