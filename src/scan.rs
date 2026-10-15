@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{
     DirInfo, GLOBAL_CACHES, MIN_SIZE_MB, ScanMsg, TARGET_DIRS, configured_build_root, run_tool,
@@ -245,55 +245,72 @@ fn discover(
     }
 }
 
-pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
-    let start = Instant::now();
-    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-    let mut seen = HashSet::new();
-    // Finish cargo-sweep before any worker measures build trees it may mutate.
-    // Caches and projects then share one pool, including across filesystems.
-    let mut sweep_exclusions = protected.clone();
-    sweep_exclusions.extend_from_slice(crate::docker::managed_roots());
-    let sweep_targets = if crate::docker::managed_store(&root) {
-        Vec::new()
-    } else {
-        sweep_dirs(&root, &sweep_exclusions)
-    };
-    for dir in sweep_targets {
+fn sweep(root: &Path, protected: &[PathBuf], tx: &mpsc::Sender<ScanMsg>) {
+    if crate::docker::managed_store(root) {
+        return;
+    }
+    let mut exclusions = protected.to_vec();
+    exclusions.extend_from_slice(crate::docker::managed_roots());
+    for dir in sweep_dirs(root, &exclusions) {
         run_tool(
             "cargo-sweep",
             Command::new("cargo-sweep")
                 .args(["sweep", "--recursive", "--time", "10"])
                 .arg(&dir),
-            &tx,
+            tx,
         );
     }
-    let sweep_elapsed = start.elapsed();
-    let discovery_start = Instant::now();
-    parallel_jobs(
-        WORKERS,
-        PER_DEVICE,
-        |submit| {
-            for mut dir in cache_candidates(&home, &mut seen) {
-                dir.protected = protected
-                    .iter()
-                    .any(|r| dir.path.starts_with(r) || r.starts_with(&dir.path));
-                submit(device_id(&dir.path), dir);
-            }
-            discover(
-                &root,
-                &protected,
-                &mut seen,
-                submit,
-                crate::docker::managed_store,
-            );
-        },
-        |mut dir| measure(&mut dir, &tx),
-    );
+}
+
+pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
+    let start = Instant::now();
+    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+    let mut seen = HashSet::new();
+    let build_roots = [configured_build_root(&home), home.join(".cargo/build")]
+        .map(|p| p.canonicalize().unwrap_or(p));
+    // cargo-sweep runs beside discovery so results appear immediately. Only the
+    // build trees it mutates wait for it, so they are measured after the sweep.
+    let mut sweep_elapsed = Duration::ZERO;
+    thread::scope(|scope| {
+        let sweeper = scope.spawn(|| {
+            sweep(&root, &protected, &tx);
+            start.elapsed()
+        });
+        parallel_jobs(
+            WORKERS,
+            PER_DEVICE,
+            |submit| {
+                let (swept, unswept): (Vec<_>, Vec<_>) = cache_candidates(&home, &mut seen)
+                    .into_iter()
+                    .map(|mut dir| {
+                        dir.protected = protected
+                            .iter()
+                            .any(|r| dir.path.starts_with(r) || r.starts_with(&dir.path));
+                        dir
+                    })
+                    .partition(|dir| build_roots.iter().any(|b| dir.path.starts_with(b)));
+                for dir in unswept {
+                    submit(device_id(&dir.path), dir);
+                }
+                discover(
+                    &root,
+                    &protected,
+                    &mut seen,
+                    submit,
+                    crate::docker::managed_store,
+                );
+                sweep_elapsed = sweeper.join().unwrap();
+                for dir in swept {
+                    submit(device_id(&dir.path), dir);
+                }
+            },
+            |mut dir| measure(&mut dir, &tx),
+        );
+    });
     let summary = format!(
-        "Scanned in {:.1}s (sweep {:.1}s, discovery/sizing {:.1}s; {WORKERS} workers, {PER_DEVICE}/filesystem)",
+        "Scanned in {:.1}s (sweep {:.1}s alongside discovery/sizing; {WORKERS} workers, {PER_DEVICE}/filesystem)",
         start.elapsed().as_secs_f64(),
         sweep_elapsed.as_secs_f64(),
-        discovery_start.elapsed().as_secs_f64(),
     );
     let _ = tx.send(ScanMsg::Scanning(summary.clone()));
     let _ = tx.send(ScanMsg::Tool(summary, true));
