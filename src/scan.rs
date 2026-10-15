@@ -99,6 +99,12 @@ fn device_id(path: &Path) -> u64 {
 }
 
 fn measure(dir: &mut DirInfo, tx: &mpsc::Sender<ScanMsg>) {
+    if crate::docker::managed_store(&dir.path) {
+        // Mounted image/container views share data and are expensive to walk.
+        // Zero means unknown here; the UI offers the engine's read-only report.
+        let _ = tx.send(ScanMsg::Found(dir.clone()));
+        return;
+    }
     let _ = tx.send(ScanMsg::Scanning(format!(
         "measuring {}",
         dir.path.display()
@@ -162,7 +168,31 @@ fn discover(
     protected: &[PathBuf],
     seen: &mut HashSet<PathBuf>,
     submit: &mut dyn FnMut(u64, DirInfo),
+    managed_store: impl Fn(&Path) -> bool,
 ) {
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = canonical_root.as_path();
+    let protected: Vec<_> = protected
+        .iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .collect();
+    if seen.contains(root) {
+        return;
+    }
+    if managed_store(root) {
+        seen.insert(root.to_path_buf());
+        submit(
+            device_id(root),
+            DirInfo {
+                path: root.to_path_buf(),
+                rel_path: root.display().to_string(),
+                size: 0,
+                dtype: "docker".into(),
+                protected: true,
+            },
+        );
+        return;
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -176,7 +206,13 @@ fn discover(
             let name = entry.file_name();
             let name = name.to_str().unwrap_or("");
             let path = entry.path();
-            if TARGET_DIRS.contains(&name) {
+            // Cache candidates are already queued, including ordinary visible
+            // trees such as Library/Caches/Mozilla.sccache. Do not walk them again.
+            if seen.contains(&path) {
+                continue;
+            }
+            let managed = managed_store(&path);
+            if managed || TARGET_DIRS.contains(&name) {
                 if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
                     continue;
                 }
@@ -192,8 +228,12 @@ fn discover(
                         path,
                         rel_path,
                         size: 0,
-                        dtype: name.to_owned(),
-                        protected: is_protected,
+                        dtype: if managed {
+                            "docker".into()
+                        } else {
+                            name.to_owned()
+                        },
+                        protected: is_protected || managed,
                     },
                 );
             } else if !name.starts_with('.') && name != "target" {
@@ -211,7 +251,14 @@ pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<S
     let mut seen = HashSet::new();
     // Finish cargo-sweep before any worker measures build trees it may mutate.
     // Caches and projects then share one pool, including across filesystems.
-    for dir in sweep_dirs(&root, &protected) {
+    let mut sweep_exclusions = protected.clone();
+    sweep_exclusions.extend_from_slice(crate::docker::managed_roots());
+    let sweep_targets = if crate::docker::managed_store(&root) {
+        Vec::new()
+    } else {
+        sweep_dirs(&root, &sweep_exclusions)
+    };
+    for dir in sweep_targets {
         run_tool(
             "cargo-sweep",
             Command::new("cargo-sweep")
@@ -232,7 +279,13 @@ pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<S
                     .any(|r| dir.path.starts_with(r) || r.starts_with(&dir.path));
                 submit(device_id(&dir.path), dir);
             }
-            discover(&root, &protected, &mut seen, submit);
+            discover(
+                &root,
+                &protected,
+                &mut seen,
+                submit,
+                crate::docker::managed_store,
+            );
         },
         |mut dir| measure(&mut dir, &tx),
     );
@@ -247,33 +300,22 @@ pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<S
     let _ = tx.send(ScanMsg::Done);
 }
 pub(crate) fn dir_size(path: &Path) -> u64 {
-    if cfg!(target_os = "macos") {
-        if let Ok(output) = Command::new("du").args(["-A", "-s"]).arg(path).output() {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout);
-                if let Some(n) = s
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    return n * 512;
-                }
-            }
-        }
-    }
-    if cfg!(target_os = "linux") {
-        if let Ok(output) = Command::new("du").args(["-sb"]).arg(path).output() {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout);
-                if let Some(n) = s
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    return n;
-                }
-            }
-        }
+    let (args, unit): (&[&str], u64) = if cfg!(target_os = "macos") {
+        (&["-A", "-k", "-s"], 1024)
+    } else if cfg!(target_os = "linux") {
+        (&["-sb"], 1)
+    } else {
+        (&[], 1)
+    };
+    if !args.is_empty()
+        && let Ok(output) = Command::new("du").args(args).arg(path).output()
+        && output.status.success()
+        && let Some(n) = String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+    {
+        return n.saturating_mul(unit);
     }
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
@@ -400,6 +442,7 @@ mod tests {
             &[root.join("service")],
             &mut HashSet::new(),
             &mut |_, dir| dirs.push(dir),
+            |_| false,
         );
         dirs.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(dirs.len(), 3);
@@ -409,6 +452,58 @@ mod tests {
         assert!(dirs[1].protected && dirs[1].selectable());
         assert_eq!(dirs[2].rel_path, "service/node_modules");
         assert!(dirs[2].protected && !dirs[2].selectable());
+    }
+
+    #[test]
+    fn discovery_does_not_revisit_measured_cache_trees() {
+        let fixture = Fixture::new("visited");
+        let root = fixture.0.canonicalize().unwrap();
+        let cache = root.join("Library/Caches/Mozilla.sccache");
+        fs::create_dir_all(cache.join("nested/node_modules")).unwrap();
+        fs::create_dir_all(root.join("project/node_modules")).unwrap();
+        let mut seen = HashSet::from([cache]);
+        let mut dirs = Vec::new();
+        discover(&root, &[], &mut seen, &mut |_, dir| dirs.push(dir), |_| {
+            false
+        });
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].rel_path, "project/node_modules");
+        // A scan rooted directly at an already measured cache also stops.
+        let cache = root.join("Library/Caches/Mozilla.sccache");
+        discover(&cache, &[], &mut seen, &mut |_, dir| dirs.push(dir), |_| {
+            false
+        });
+        assert_eq!(dirs.len(), 1);
+    }
+
+    #[test]
+    fn managed_stores_are_terminal_even_when_they_are_the_scan_root() {
+        let fixture = Fixture::new("managed");
+        let root = fixture.0.canonicalize().unwrap();
+        let managed = root.join("managed");
+        fs::create_dir_all(managed.join("volumes/database/node_modules")).unwrap();
+        let mut dirs = Vec::new();
+        discover(
+            &root,
+            &[],
+            &mut HashSet::new(),
+            &mut |_, dir| dirs.push(dir),
+            |path| path.starts_with(&managed),
+        );
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, managed);
+        assert_eq!(dirs[0].dtype, "docker");
+        assert!(dirs[0].protected);
+        dirs.clear();
+        discover(
+            &managed,
+            &[],
+            &mut HashSet::new(),
+            &mut |_, dir| dirs.push(dir),
+            |path| path.starts_with(&managed),
+        );
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].path, managed);
     }
 
     #[test]
@@ -496,7 +591,8 @@ mod tests {
                 }
             },
             |(index, path)| {
-                actual.lock().unwrap()[index] = dir_size(path);
+                let size = dir_size(path);
+                actual.lock().unwrap()[index] = size;
             },
         );
         let parallel_elapsed = start.elapsed();

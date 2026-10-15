@@ -1,3 +1,4 @@
+mod docker;
 mod scan;
 use scan::{dir_size, scan_bg};
 
@@ -46,11 +47,13 @@ struct DirInfo {
 
 impl DirInfo {
     fn selectable(&self) -> bool {
-        !self.protected || self.dtype == ".git"
+        !docker::managed_store(&self.path) && (!self.protected || self.dtype == ".git")
     }
 
     fn action(&self) -> &'static str {
-        if self.dtype == ".git" {
+        if docker::managed_store(&self.path) {
+            "inspect [i]"
+        } else if self.dtype == ".git" {
             "gc"
         } else if self.protected {
             "in use"
@@ -125,6 +128,44 @@ fn parse_pitchfork_roots(text: &str, home: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_store_is_inspect_only_even_if_marked_deletable() {
+        let Some(root) = docker::managed_roots().first() else {
+            return;
+        };
+        let dir = DirInfo {
+            path: root.join(format!(".devclean-test-absent-{}", std::process::id())),
+            rel_path: "OrbStack/docker".into(),
+            size: 0,
+            dtype: "docker".into(),
+            protected: false,
+        };
+        assert!(!dir.selectable());
+        assert_eq!(dir.action(), "inspect [i]");
+        // Never point a removal regression test at existing user data.
+        assert!(
+            fs::symlink_metadata(&dir.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        );
+        assert_eq!(
+            remove_tree(&dir.path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(ScanMsg::Found(dir)).unwrap();
+        tx.send(ScanMsg::Done).unwrap();
+        let mut app = App::new(rx);
+        app.poll_scan();
+        app.select_all();
+        assert_eq!(app.selected_count(), 0);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("inspect [i]"));
+        assert!(rendered.contains("Docker usage: inspect"));
+    }
 
     #[test]
     fn polling_keeps_channel_open_between_scan_batches() {
@@ -416,6 +457,7 @@ struct App {
     view_rows: Vec<ViewRow>,
     cursor: usize,
     scroll_offset: usize,
+    docker: Option<docker::Inspector>,
 }
 
 #[derive(PartialEq)]
@@ -471,6 +513,12 @@ fn sweep_dirs(root: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
 
 // ponytail: one retry — Finder can drop a .DS_Store into the tree mid-delete
 fn remove_tree(path: &Path) -> io::Result<()> {
+    if docker::is_managed_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "OrbStack storage is managed by Docker; inspect and manage its objects instead",
+        ));
+    }
     fs::remove_dir_all(path).or_else(|e| {
         if path.exists() {
             fs::remove_dir_all(path)
@@ -510,6 +558,7 @@ impl App {
             view_rows: Vec::new(),
             cursor: 0,
             scroll_offset: 0,
+            docker: None,
         }
     }
 
@@ -677,7 +726,20 @@ impl App {
         }
     }
 
+    fn inspect_at_cursor(&mut self) -> bool {
+        if let Some(ViewRow::Item { dir_idx }) = self.view_rows.get(self.cursor) {
+            if docker::is_managed_path(&self.dirs[*dir_idx].path) {
+                self.docker = Some(docker::Inspector::new(docker::Target::OrbStack));
+                return true;
+            }
+        }
+        false
+    }
+
     fn expand_current(&mut self) {
+        if self.inspect_at_cursor() {
+            return;
+        }
         if let Some(ViewRow::Header { ref key, .. }) = self.view_rows.get(self.cursor).cloned() {
             self.collapsed.remove(&*key);
             self.rebuild_view();
@@ -803,6 +865,10 @@ impl App {
 }
 
 fn draw(frame: &mut Frame, app: &mut App) {
+    if let Some(inspector) = &app.docker {
+        inspector.draw(frame);
+        return;
+    }
     let area = frame.area();
     match app.phase {
         Phase::Done => draw_done(frame, area, app),
@@ -830,15 +896,27 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         String::new()
     };
-    let scan_indicator = if scanning { " ◐ scanning" } else { "" };
+    let scan_indicator = if scanning {
+        " ◐ scanning".to_owned()
+    } else if app.scan_status.starts_with("Scanned in ") {
+        format!(" | {}", app.scan_status)
+    } else {
+        String::new()
+    };
     let mode_label = match app.group_mode {
         GroupMode::ByType => "by type",
         GroupMode::ByFolder => "by folder",
     };
+    let docker_note = if app.dirs.iter().any(|d| docker::managed_store(&d.path)) {
+        " + Docker usage: inspect"
+    } else {
+        ""
+    };
     let header = Paragraph::new(format!(
-        " {} dirs ({}) [{}]{}{}",
+        " {} dirs ({}{}) [{}]{}{}",
         app.dirs.len(),
         ByteSize(app.total_size()),
+        docker_note,
         mode_label,
         sel_text,
         scan_indicator,
@@ -884,6 +962,14 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                     let indices = app.group_indices(key);
                     let count = indices.len();
                     let group_size: u64 = indices.iter().map(|&i| app.dirs[i].size).sum();
+                    let engine_note = if indices
+                        .iter()
+                        .any(|&i| docker::managed_store(&app.dirs[i].path))
+                    {
+                        " + engine"
+                    } else {
+                        ""
+                    };
                     let sel_count = indices.iter().filter(|&&i| app.selected[i]).count();
                     let selectable = indices
                         .iter()
@@ -922,7 +1008,12 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                         Span::styled(format!("{} ", arrow), Style::default().fg(Color::DarkGray)),
                         Span::styled(format!("{}", key), Style::default().fg(header_color).bold()),
                         Span::styled(
-                            format!("  ({} dirs, {})", count, ByteSize(group_size)),
+                            format!(
+                                "  ({} dirs, {}{})",
+                                count,
+                                ByteSize(group_size),
+                                engine_note
+                            ),
                             Style::default().fg(Color::DarkGray),
                         ),
                     ];
@@ -943,6 +1034,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 }
                 ViewRow::Item { dir_idx } => {
                     let dir = &app.dirs[*dir_idx];
+                    let managed = docker::managed_store(&dir.path);
                     let sel = app.selected[*dir_idx];
                     let check = if !dir.selectable() {
                         "-"
@@ -955,7 +1047,11 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
 
                     let bar_w = 12;
                     let filled = (dir.size as f64 / max_size as f64 * bar_w as f64) as usize;
-                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+                    let bar = if managed {
+                        " ".repeat(bar_w)
+                    } else {
+                        format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled))
+                    };
 
                     let pct = if total_size > 0 {
                         dir.size as f64 / total_size as f64 * 100.0
@@ -989,9 +1085,20 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                         type_span,
                         Span::raw(format!("{:<30} ", display_path)),
                         Span::styled(bar, Style::default().fg(Color::Cyan)),
-                        Span::raw(format!(" {:>9}", ByteSize(dir.size).to_string())),
+                        Span::raw(format!(
+                            " {:>9}",
+                            if managed {
+                                "engine".into()
+                            } else {
+                                ByteSize(dir.size).to_string()
+                            }
+                        )),
                         Span::styled(
-                            format!(" {:>5.1}%", pct),
+                            if managed {
+                                "      ".into()
+                            } else {
+                                format!(" {:>5.1}%", pct)
+                            },
                             Style::default().fg(Color::DarkGray),
                         ),
                         Span::styled(
@@ -1009,7 +1116,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                     } else {
                         Style::default()
                     };
-                    if !dir.selectable() {
+                    if !dir.selectable() && !docker::managed_store(&dir.path) {
                         style = style.fg(Color::DarkGray);
                     }
                     lines.push(Line::from(spans).style(style));
@@ -1023,13 +1130,13 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Footer
     let footer_text = match app.phase {
-        Phase::Scanning => format!(" {}", app.scan_status),
+        Phase::Scanning => format!(" d Docker | {}", app.scan_status),
         Phase::Confirming => format!(
             " Delete {} dirs ({})? [y]es / [n]o / [q]uit",
             app.selected_count(),
             ByteSize(app.selected_size())
         ),
-        _ => " ↑↓ move | Space sel | ←→ fold | Tab group | a all | n none | Enter go | q quit"
+        _ => " ↑↓ move | Space sel | ←→ fold/inspect | i inspect | d Docker | Tab group | a/n all/none | Enter go | q quit"
             .to_string(),
     };
     let footer_color = match app.phase {
@@ -1319,11 +1426,24 @@ fn main() -> io::Result<()> {
 
     loop {
         app.poll_scan();
+        if let Some(inspector) = &mut app.docker {
+            inspector.poll();
+        }
         terminal.draw(|f| draw(f, &mut app))?;
 
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                if let Some(inspector) = &mut app.docker {
+                    if inspector.key(key.code) {
+                        app.docker = None;
+                    }
+                    continue;
+                }
+                if key.code == KeyCode::Char('d') && app.phase != Phase::Confirming {
+                    app.docker = Some(docker::Inspector::new(docker::Target::Current));
                     continue;
                 }
                 match app.phase {
@@ -1336,12 +1456,18 @@ fn main() -> io::Result<()> {
                         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
                         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
                         KeyCode::Char(' ') => app.toggle_at_cursor(),
+                        KeyCode::Char('i') => {
+                            app.inspect_at_cursor();
+                        }
                         KeyCode::Left | KeyCode::Char('h') => app.collapse_current(),
                         KeyCode::Right | KeyCode::Char('l') => app.expand_current(),
                         KeyCode::Tab => app.cycle_group_mode(),
                         KeyCode::Char('a') => app.select_all(),
                         KeyCode::Char('n') => app.select_none(),
                         KeyCode::Enter => {
+                            if app.inspect_at_cursor() {
+                                continue;
+                            }
                             if app.selected_count() > 0 {
                                 app.phase = Phase::Confirming;
                             }
