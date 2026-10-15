@@ -172,22 +172,28 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(rx);
         app.poll_scan();
-        assert!(app.phase == Phase::Scanning);
-        assert!(app.scan_rx.is_some());
+        assert!(app.phase == Phase::Selecting);
+        assert!(app.scanning());
 
         for i in 0..3 {
             tx.send(ScanMsg::Found(DirInfo {
                 path: PathBuf::from(format!("project-{i}/node_modules")),
                 rel_path: format!("project-{i}/node_modules"),
-                size: 100_000_000,
+                size: 100_000_000 * (i as u64 + 1),
                 dtype: "node_modules".into(),
                 protected: false,
             }))
             .unwrap();
             app.poll_scan();
             assert_eq!(app.dirs.len(), i + 1);
-            assert!(app.phase == Phase::Scanning);
+            assert!(app.scanning());
+            if i == 0 {
+                app.move_down();
+                app.toggle_at_cursor();
+            }
         }
+        assert!(app.view_rows[app.cursor] == ViewRow::Item { dir_idx: 0 });
+        assert!(app.selected[0]);
         tx.send(ScanMsg::Done).unwrap();
         app.poll_scan();
         assert!(app.phase == Phase::Selecting);
@@ -438,7 +444,7 @@ enum GroupMode {
     ByFolder,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum ViewRow {
     Header { key: String },
     Item { dir_idx: usize },
@@ -462,7 +468,6 @@ struct App {
 
 #[derive(PartialEq)]
 enum Phase {
-    Scanning,
     Selecting,
     Confirming,
     Deleting,
@@ -550,7 +555,7 @@ impl App {
             selected: Vec::new(),
             results: Vec::new(),
             total_freed: 0,
-            phase: Phase::Scanning,
+            phase: Phase::Selecting,
             scan_rx: Some(scan_rx),
             scan_status: "Starting scan...".into(),
             group_mode: GroupMode::ByType,
@@ -569,7 +574,12 @@ impl App {
         }
     }
 
+    fn scanning(&self) -> bool {
+        self.scan_rx.is_some()
+    }
+
     fn rebuild_view(&mut self) {
+        let row_at_cursor = self.view_rows.get(self.cursor).cloned();
         let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (i, dir) in self.dirs.iter().enumerate() {
             let key = self.group_key(dir);
@@ -599,8 +609,11 @@ impl App {
             }
         }
 
-        // Clamp cursor
-        if !self.view_rows.is_empty() && self.cursor >= self.view_rows.len() {
+        // New scan results reorder rows; keep the cursor on the row it was on
+        if let Some(i) = row_at_cursor.and_then(|row| self.view_rows.iter().position(|r| *r == row))
+        {
+            self.cursor = i;
+        } else if !self.view_rows.is_empty() && self.cursor >= self.view_rows.len() {
             self.cursor = self.view_rows.len() - 1;
         }
     }
@@ -643,12 +656,10 @@ impl App {
         }
         if finished {
             self.scan_rx = None;
-            if self.dirs.is_empty() {
+            if self.dirs.is_empty() && self.phase == Phase::Selecting {
                 self.phase = Phase::Done;
                 self.results
                     .push(("No directories found larger than 50MB".into(), false));
-            } else {
-                self.phase = Phase::Selecting;
             }
         }
     }
@@ -884,7 +895,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
     ])
     .split(area);
 
-    let scanning = app.phase == Phase::Scanning;
+    let scanning = app.scanning();
 
     // Header
     let sel_text = if app.selected_count() > 0 {
@@ -897,7 +908,7 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
         String::new()
     };
     let scan_indicator = if scanning {
-        " ◐ scanning".to_owned()
+        format!(" ◐ {}", app.scan_status)
     } else if app.scan_status.starts_with("Scanned in ") {
         format!(" | {}", app.scan_status)
     } else {
@@ -1130,7 +1141,6 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
 
     // Footer
     let footer_text = match app.phase {
-        Phase::Scanning => format!(" d Docker | {}", app.scan_status),
         Phase::Confirming => format!(
             " Delete {} dirs ({})? [y]es / [n]o / [q]uit",
             app.selected_count(),
@@ -1447,10 +1457,6 @@ fn main() -> io::Result<()> {
                     continue;
                 }
                 match app.phase {
-                    Phase::Scanning => match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        _ => {}
-                    },
                     Phase::Selecting => match key.code {
                         KeyCode::Char('q') | KeyCode::Esc => break,
                         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
