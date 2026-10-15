@@ -83,6 +83,29 @@ fn protected_roots() -> Vec<PathBuf> {
     roots
 }
 
+// Reading an evicted iCloud or File Provider file downloads it onto the main disk,
+// so neither cargo-sweep nor discovery may ever enter these trees. ~/Library holds
+// iCloud Drive and CloudStorage plus app-owned data; its caches are listed separately.
+// iCloud "Desktop & Documents" marks ~/Desktop and ~/Documents as File Provider domains.
+fn cloud_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home.join("Library")];
+    if let Ok(entries) = fs::read_dir(home) {
+        roots.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && is_file_provider(p)),
+        );
+    }
+    roots
+}
+
+fn is_file_provider(path: &Path) -> bool {
+    Command::new("xattr").arg(path).output().is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout).contains("com.apple.file-provider-domain-id")
+    })
+}
+
 fn expand_home(dir: &str, home: &str) -> PathBuf {
     match dir.strip_prefix("~/") {
         Some(rest) => PathBuf::from(home).join(rest),
@@ -423,9 +446,31 @@ dir = "~"
         assert_eq!(dirs, vec![root.join("free"), root.join("mixed/other")]);
 
         assert!(sweep_dirs(&root.join("mixed/protected"), &protected).is_empty());
+        assert!(sweep_dirs(&root.join("mixed/protected/inner"), &protected).is_empty());
         assert_eq!(sweep_dirs(&root, &[]), vec![root.clone()]);
 
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sweep_from_home_never_enters_cloud_storage() {
+        let home = env::temp_dir().join(format!("devclean-cloud-{}", std::process::id()));
+        for rel in [
+            "dev",
+            "Library/Caches",
+            "Library/Mobile Documents/com~apple~CloudDocs",
+            "Library/CloudStorage/Dropbox",
+        ] {
+            fs::create_dir_all(home.join(rel)).unwrap();
+        }
+
+        let cloud = cloud_roots(&home);
+        assert_eq!(cloud, vec![home.join("Library")]);
+        assert_eq!(sweep_dirs(&home, &cloud), vec![home.join("dev")]);
+        let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+        assert!(sweep_dirs(&icloud, &cloud).is_empty());
+
+        fs::remove_dir_all(&home).ok();
     }
 
     #[test]
@@ -512,7 +557,7 @@ fn run_tool(label: &str, cmd: &mut Command, tx: &mpsc::Sender<ScanMsg>) {
 // cargo-sweep trims by artifact age, so a long-running service's release binary
 // looks stale while the service is still using it. Never descend into protected roots.
 fn sweep_dirs(root: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
-    if protected.iter().any(|p| p == root) {
+    if protected.iter().any(|p| root.starts_with(p)) {
         return Vec::new();
     }
     if !protected.iter().any(|p| p.starts_with(root)) {
@@ -1528,5 +1573,9 @@ fn main() -> io::Result<()> {
 
     disable_raw_mode()?;
     execute!(stdout(), LeaveAlternateScreen)?;
+    // Quitting mid-scan must not leave cargo-sweep or du running without us.
+    let _ = Command::new("pkill")
+        .args(["-P", &std::process::id().to_string()])
+        .status();
     Ok(())
 }
