@@ -1494,10 +1494,27 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    if first.as_deref() == Some("--version") {
+        println!("devclean {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if let Some(flag) = first.as_deref().filter(|a| a.starts_with('-')) {
+        eprintln!(
+            "devclean: unknown option {flag}\nusage: devclean [DIR] | --prune [DAYS] | --version"
+        );
+        std::process::exit(2);
+    }
+
     let root = first
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap());
-    let root = root.canonicalize().unwrap_or(root);
+    let root = match root.canonicalize() {
+        Ok(root) if root.is_dir() => root,
+        _ => {
+            eprintln!("devclean: not a directory: {}", root.display());
+            std::process::exit(2);
+        }
+    };
     let protected = protected_roots();
 
     enable_raw_mode()?;
