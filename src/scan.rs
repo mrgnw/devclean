@@ -265,7 +265,18 @@ fn sweep(root: &Path, protected: &[PathBuf], tx: &mpsc::Sender<ScanMsg>) {
 pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
     let start = Instant::now();
     let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-    let mut seen = HashSet::new();
+    let cloud = crate::cloud_roots(&home);
+    if cloud.iter().any(|c| root.starts_with(c)) {
+        let _ = tx.send(ScanMsg::Tool(
+            format!("Refusing to scan cloud storage: {}", root.display()),
+            false,
+        ));
+        let _ = tx.send(ScanMsg::Done);
+        return;
+    }
+    // Discovery never walks into a tree already in `seen`.
+    let mut seen: HashSet<PathBuf> = cloud.iter().cloned().collect();
+    let sweep_exclusions = [protected.as_slice(), cloud.as_slice()].concat();
     let build_roots = [configured_build_root(&home), home.join(".cargo/build")]
         .map(|p| p.canonicalize().unwrap_or(p));
     // cargo-sweep runs beside discovery so results appear immediately. Only the
@@ -273,7 +284,7 @@ pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<S
     let mut sweep_elapsed = Duration::ZERO;
     thread::scope(|scope| {
         let sweeper = scope.spawn(|| {
-            sweep(&root, &protected, &tx);
+            sweep(&root, &sweep_exclusions, &tx);
             start.elapsed()
         });
         parallel_jobs(
