@@ -1,3 +1,6 @@
+mod scan;
+use scan::{dir_size, scan_bg};
+
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -12,7 +15,7 @@ use bytesize::ByteSize;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{prelude::*, widgets::*};
 
@@ -155,7 +158,8 @@ mod tests {
     fn polling_finishes_when_scan_sender_disconnects() {
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(rx);
-        tx.send(ScanMsg::Tool("scan warning".into(), false)).unwrap();
+        tx.send(ScanMsg::Tool("scan warning".into(), false))
+            .unwrap();
         drop(tx);
         app.poll_scan();
         assert!(app.phase == Phase::Done);
@@ -273,28 +277,6 @@ mod tests {
         fs::write(root.join("debug/fresh"), b"x").unwrap();
         assert!(newest_mtime(&root) >= dir_only);
         fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn global_caches_are_home_relative_and_deletable() {
-        for rel in GLOBAL_CACHES {
-            assert!(!rel.starts_with('/'), "{rel} must be home-relative");
-        }
-
-        let (tx, rx) = mpsc::channel();
-        scan_global_caches(&tx);
-        drop(tx);
-
-        let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-        let build_root = configured_build_root(&home);
-        for msg in rx {
-            let ScanMsg::Found(dir) = msg else { continue };
-            assert_eq!(dir.dtype, "cache");
-            assert_eq!(dir.action(), "rm");
-            assert!(dir.selectable());
-            assert!(dir.path.starts_with(&home) || dir.path == build_root);
-            assert!(dir.size >= MIN_SIZE_MB * 1024 * 1024);
-        }
     }
 
     #[test]
@@ -445,55 +427,6 @@ enum Phase {
     Done,
 }
 
-fn dir_size(path: &Path) -> u64 {
-    if cfg!(target_os = "macos") {
-        if let Ok(output) = Command::new("du").args(["-A", "-s"]).arg(path).output() {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout);
-                if let Some(n) = s
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    return n * 512;
-                }
-            }
-        }
-    }
-    if cfg!(target_os = "linux") {
-        if let Ok(output) = Command::new("du").args(["-sb"]).arg(path).output() {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout);
-                if let Some(n) = s
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    return n;
-                }
-            }
-        }
-    }
-    let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_file() {
-                if let Ok(m) = entry.metadata() {
-                    total += m.len();
-                }
-            } else if ft.is_dir() {
-                stack.push(entry.path());
-            }
-        }
-    }
-    total
-}
-
 fn run_tool(label: &str, cmd: &mut Command, tx: &mpsc::Sender<ScanMsg>) {
     let _ = tx.send(ScanMsg::Scanning(format!("running {label}...")));
     let msg = match cmd.output() {
@@ -512,34 +445,6 @@ fn run_tool(label: &str, cmd: &mut Command, tx: &mpsc::Sender<ScanMsg>) {
         Err(e) => (format!("{label}: {e}"), false),
     };
     let _ = tx.send(ScanMsg::Tool(msg.0, msg.1));
-}
-
-fn scan_global_caches(tx: &mpsc::Sender<ScanMsg>) {
-    let home = PathBuf::from(env::var("HOME").unwrap_or_default());
-    let build_root = configured_build_root(&home);
-    let caches = GLOBAL_CACHES
-        .iter()
-        .map(|rel| (home.join(rel), format!("~/{rel}")))
-        .chain(
-            (build_root != home.join(".cargo/build"))
-                .then(|| (build_root.clone(), build_root.display().to_string())),
-        );
-    for (path, rel_path) in caches {
-        if !path.is_dir() {
-            continue;
-        }
-        let _ = tx.send(ScanMsg::Scanning(path.display().to_string()));
-        let size = dir_size(&path);
-        if size >= MIN_SIZE_MB * 1024 * 1024 {
-            let _ = tx.send(ScanMsg::Found(DirInfo {
-                path,
-                rel_path,
-                size,
-                dtype: "cache".into(),
-                protected: false,
-            }));
-        }
-    }
 }
 
 // cargo-sweep trims by artifact age, so a long-running service's release binary
@@ -562,62 +467,6 @@ fn sweep_dirs(root: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
-    scan_global_caches(&tx);
-    for dir in sweep_dirs(&root, &protected) {
-        run_tool(
-            "cargo-sweep",
-            Command::new("cargo-sweep")
-                .args(["sweep", "--recursive", "--time", "10"])
-                .arg(&dir),
-            &tx,
-        );
-    }
-    let targets: HashSet<&str> = TARGET_DIRS.iter().copied().collect();
-    let mut stack = vec![root.clone()];
-
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_dir() {
-                continue;
-            }
-
-            let name = entry.file_name();
-            let name_str = name.to_str().unwrap_or("");
-
-            if targets.contains(name_str) {
-                let path = entry.path();
-                let _ = tx.send(ScanMsg::Scanning(path.display().to_string()));
-                let size = dir_size(&path);
-                if size >= MIN_SIZE_MB * 1024 * 1024 {
-                    let rel_path = path
-                        .strip_prefix(&root)
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string();
-                    let is_protected = protected.iter().any(|r| path.starts_with(r));
-                    let _ = tx.send(ScanMsg::Found(DirInfo {
-                        path,
-                        rel_path,
-                        size,
-                        dtype: name_str.to_string(),
-                        protected: is_protected,
-                    }));
-                }
-            } else if !name_str.starts_with('.') {
-                stack.push(entry.path());
-            }
-        }
-    }
-
-    let _ = tx.send(ScanMsg::Done);
 }
 
 // ponytail: one retry — Finder can drop a .DS_Store into the tree mid-delete
