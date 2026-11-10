@@ -11,6 +11,12 @@
 		<string>--prune</string>
 	</array>
 
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/Users/m/.local/bin:/Users/m/.local/share/fnm/aliases/default/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+
 	<key>StartCalendarInterval</key>
 	<dict>
 		<key>Hour</key>
