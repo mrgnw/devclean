@@ -215,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_reports_success_missing_binary_and_nonzero_exit() {
+        assert!(run_cleanup("true", &[]).is_ok());
+        assert!(
+            run_cleanup("devclean-no-such-binary", &[])
+                .unwrap_err()
+                .contains("No such file")
+        );
+        assert!(
+            run_cleanup("false", &[])
+                .unwrap_err()
+                .contains("exit status: 1")
+        );
+    }
+
+    #[test]
     fn prune_drops_only_idle_build_dirs() {
         let root = env::temp_dir().join(format!("devclean-prune-{}", std::process::id()));
         let stale = root.join("aa");
@@ -1371,7 +1386,31 @@ fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
     pruned
 }
 
-fn prune(days: u64) -> io::Result<()> {
+fn run_cleanup(bin: &str, args: &[&str]) -> Result<String, String> {
+    let output = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    if output.status.success() {
+        let out = String::from_utf8_lossy(&output.stdout);
+        let last = out.lines().rev().find(|l| l.contains("Removed"));
+        return Ok(format!(
+            "{bin} {}: {}",
+            args.join(" "),
+            last.unwrap_or("done").trim()
+        ));
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    let first = err.lines().next().unwrap_or("failed");
+    Err(format!(
+        "{bin} {}: {} ({})",
+        args.join(" "),
+        first,
+        output.status
+    ))
+}
+
+fn prune(days: u64) -> bool {
     let home = PathBuf::from(env::var("HOME").unwrap_or_default());
     let root = configured_build_root(&home);
     let pruned = prune_stale_build_dirs(&root, &home, days);
@@ -1383,28 +1422,17 @@ fn prune(days: u64) -> io::Result<()> {
         ByteSize(pruned.freed)
     );
 
+    let mut ok = true;
     for (bin, args) in [("uv", ["cache", "prune"]), ("pnpm", ["store", "prune"])] {
-        match Command::new(bin).args(args).output() {
-            Ok(o) if o.status.success() => {
-                let out = String::from_utf8_lossy(&o.stdout).into_owned();
-                let last = out.lines().rev().find(|l| l.contains("Removed"));
-                println!(
-                    "{bin} {}: {}",
-                    args.join(" "),
-                    last.unwrap_or("done").trim()
-                );
+        match run_cleanup(bin, &args) {
+            Ok(line) => println!("{line}"),
+            Err(line) => {
+                eprintln!("{line}");
+                ok = false;
             }
-            Ok(o) => println!(
-                "{bin}: {}",
-                String::from_utf8_lossy(&o.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("failed")
-            ),
-            Err(e) => println!("{bin}: {e}"),
         }
     }
-    Ok(())
+    ok
 }
 
 fn main() -> io::Result<()> {
@@ -1415,7 +1443,10 @@ fn main() -> io::Result<()> {
             .next()
             .and_then(|d| d.parse().ok())
             .unwrap_or(STALE_DAYS);
-        return prune(days);
+        if !prune(days) {
+            std::process::exit(1);
+        }
+        return Ok(());
     }
 
     let root = first
