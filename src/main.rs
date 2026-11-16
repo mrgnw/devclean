@@ -474,6 +474,19 @@ dir = "~"
     }
 
     #[test]
+    #[cfg(unix)]
+    fn sweep_does_not_follow_a_symlink_to_cloud_storage() {
+        let home = env::temp_dir().join(format!("devclean-cloud-link-{}", std::process::id()));
+        fs::create_dir_all(home.join("Library")).unwrap();
+        fs::create_dir_all(home.join("dev")).unwrap();
+        std::os::unix::fs::symlink(home.join("Library"), home.join("cloud-link")).unwrap();
+
+        assert_eq!(sweep_dirs(&home, &[home.join("Library")]), vec![home.join("dev")]);
+
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn protected_dirs_lock_unless_git() {
         let dir = |dtype: &str, protected: bool| DirInfo {
             path: PathBuf::new(),
@@ -568,7 +581,9 @@ fn sweep_dirs(root: &Path, protected: &[PathBuf]) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name();
-            if path.is_dir() && !name.to_str().unwrap_or("").starts_with('.') {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && !name.to_str().unwrap_or("").starts_with('.')
+            {
                 out.extend(sweep_dirs(&path, protected));
             }
         }
