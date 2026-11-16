@@ -270,6 +270,7 @@ pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<S
     let start = Instant::now();
     let home = PathBuf::from(env::var("HOME").unwrap_or_default());
     let home = canonical_home(home);
+    let protected: Vec<_> = protected.into_iter().map(canonical_home).collect();
     let cloud = crate::cloud_roots(&home);
     if cloud.iter().any(|c| root.starts_with(c)) {
         let _ = tx.send(ScanMsg::Tool(
@@ -402,12 +403,15 @@ mod tests {
         let home = fixture.0.join("home");
         fs::create_dir_all(home.join("Library")).unwrap();
         fs::create_dir_all(home.join("dev")).unwrap();
+        fs::create_dir_all(home.join("dev/service")).unwrap();
         let alias = fixture.0.join("alias");
         std::os::unix::fs::symlink(&home, &alias).unwrap();
 
         let normalized = canonical_home(alias);
         let targets = sweep_dirs(&home.canonicalize().unwrap(), &crate::cloud_roots(&normalized));
         assert_eq!(targets, vec![normalized.join("dev")]);
+        let protected_service = canonical_home(fixture.0.join("alias/dev/service"));
+        assert!(sweep_dirs(&normalized.join("dev"), &[protected_service]).is_empty());
     }
 
     #[test]
