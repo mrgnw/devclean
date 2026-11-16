@@ -245,6 +245,10 @@ fn discover(
     }
 }
 
+fn canonical_home(home: PathBuf) -> PathBuf {
+    home.canonicalize().unwrap_or(home)
+}
+
 fn sweep(root: &Path, protected: &[PathBuf], tx: &mpsc::Sender<ScanMsg>) {
     if crate::docker::managed_store(root) {
         return;
@@ -265,6 +269,7 @@ fn sweep(root: &Path, protected: &[PathBuf], tx: &mpsc::Sender<ScanMsg>) {
 pub(crate) fn scan_bg(root: PathBuf, protected: Vec<PathBuf>, tx: mpsc::Sender<ScanMsg>) {
     let start = Instant::now();
     let home = PathBuf::from(env::var("HOME").unwrap_or_default());
+    let home = canonical_home(home);
     let cloud = crate::cloud_roots(&home);
     if cloud.iter().any(|c| root.starts_with(c)) {
         let _ = tx.send(ScanMsg::Tool(
@@ -388,6 +393,21 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cloud_exclusions_match_a_canonical_scan_root() {
+        let fixture = Fixture::new("home-alias");
+        let home = fixture.0.join("home");
+        fs::create_dir_all(home.join("Library")).unwrap();
+        fs::create_dir_all(home.join("dev")).unwrap();
+        let alias = fixture.0.join("alias");
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+
+        let normalized = canonical_home(alias);
+        let targets = sweep_dirs(&home.canonicalize().unwrap(), &crate::cloud_roots(&normalized));
+        assert_eq!(targets, vec![normalized.join("dev")]);
     }
 
     #[test]
