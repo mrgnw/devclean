@@ -1,5 +1,7 @@
 mod docker;
 mod scan;
+#[cfg(unix)]
+mod worktree_prune;
 use scan::{dir_size, scan_bg};
 
 use std::collections::{BTreeMap, HashSet};
@@ -1420,7 +1422,7 @@ fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
         gone: 0,
         idle: 0,
     };
-    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days * 86_400)) else {
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(86_400))) else {
         return pruned;
     };
     for path in workspace_build_dirs(build_root) {
@@ -1497,6 +1499,14 @@ fn prune(days: u64) -> bool {
         pruned.idle,
         ByteSize(pruned.freed)
     );
+
+	#[cfg(unix)]
+	if !home.as_os_str().is_empty()
+		&& let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
+	{
+		let removed = worktree_prune::prune(&home, cutoff, &protected_roots());
+		println!("Paseo worktree prune: {removed} directories removed");
+	}
 
     let mut ok = true;
     for (bin, args) in [("uv", ["cache", "prune"]), ("pnpm", ["store", "prune"])] {
