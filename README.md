@@ -14,11 +14,14 @@ devclean [ROOT]
 `ROOT` defaults to the current directory. The scan lists these directories of 50 MB or more, with sizes, grouped by type or folder:
 
 - `node_modules`, `.venv`, `.git`, `docker`
+- Build output: `.svelte-kit`, `.local-build`, `.next`, `.turbo`, and `build` / `dist` when verified as ignored outputs of a project with a build manifest.
 - Home caches: `~/.cargo/build` (or the `[build] build-dir` from `~/.cargo/config.toml`), `~/.cargo/registry/cache`, `~/.cargo/registry/src`, `~/Library/Caches/Mozilla.sccache`
 
 Before listing, it runs `cargo-sweep sweep --recursive --time 10` over `ROOT`, skipping protected roots.
 
 Selected items are removed after a confirm prompt. `.git` entries are garbage-collected (`git gc --aggressive --prune`) instead of deleted. After deleting `node_modules` it runs `pnpm store prune`; after deleting `.venv` it runs `uv cache prune`.
+
+Each measured directory shows its own modification age in days. This is a useful selection hint, but it does not prove that a project is inactive. `build` and `dist` are checked again before removal; source directories and tracked files are not considered verified build outputs. These additional directories are interactive-only and are not included in the nightly `--prune` job.
 
 OrbStack's Docker storage is inspect-only (`i` or `d`); devclean never deletes it.
 

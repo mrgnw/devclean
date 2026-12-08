@@ -22,7 +22,18 @@ use crossterm::{
 };
 use ratatui::{prelude::*, widgets::*};
 
-const TARGET_DIRS: &[&str] = &["node_modules", ".venv", ".git", "docker"];
+const TARGET_DIRS: &[&str] = &[
+    "node_modules",
+    ".venv",
+    ".git",
+    "docker",
+    ".svelte-kit",
+    ".local-build",
+    ".next",
+    ".turbo",
+    "build",
+    "dist",
+];
 const MIN_SIZE_MB: u64 = 50;
 
 // Home-relative caches outside the scan root. cargo's own GC (`[cache]
@@ -45,6 +56,7 @@ struct DirInfo {
     size: u64,
     dtype: String,
     protected: bool,
+    age_days: Option<u64>,
 }
 
 impl DirInfo {
@@ -165,6 +177,7 @@ mod tests {
             size: 0,
             dtype: "docker".into(),
             protected: false,
+            age_days: None,
         };
         assert!(!dir.selectable());
         assert_eq!(dir.action(), "inspect [i]");
@@ -207,6 +220,7 @@ mod tests {
                 size: 100_000_000 * (i as u64 + 1),
                 dtype: "node_modules".into(),
                 protected: false,
+                age_days: None,
             }))
             .unwrap();
             app.poll_scan();
@@ -496,6 +510,7 @@ dir = "~"
             size: 0,
             dtype: dtype.into(),
             protected,
+            age_days: None,
         };
 
         assert_eq!(dir(".git", true).action(), "gc");
@@ -891,6 +906,13 @@ impl App {
                             .push((format!("Failed to clean {}", dir.rel_path), false));
                     }
                 }
+            } else if matches!(dir.dtype.as_str(), "build" | "dist")
+                && !scan::is_generated_output(&dir.path)
+            {
+                self.results.push((
+                    format!("Skipped {}: output no longer verified", dir.rel_path),
+                    false,
+                ));
             } else {
                 match remove_tree(&dir.path) {
                     Ok(_) => {
@@ -1187,6 +1209,15 @@ fn draw_main(frame: &mut Frame, area: Rect, app: &mut App) {
                             } else {
                                 format!(" {:>5.1}%", pct)
                             },
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!(
+                                " {:>5}",
+                                dir.age_days
+                                    .map(|d| format!("{d}d"))
+                                    .unwrap_or_else(|| "-".into())
+                            ),
                             Style::default().fg(Color::DarkGray),
                         ),
                         Span::styled(
