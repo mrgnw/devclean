@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::{
     DirInfo, GLOBAL_CACHES, MIN_SIZE_MB, ScanMsg, TARGET_DIRS, configured_build_root, run_tool,
@@ -112,6 +112,16 @@ fn measure(dir: &mut DirInfo, tx: &mpsc::Sender<ScanMsg>) {
     // du normally counts a symlink itself. Resolve only the candidate root;
     // symlinks inside its tree remain unfollowed.
     let path = dir.path.canonicalize().unwrap_or_else(|_| dir.path.clone());
+    dir.age_days = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| {
+            SystemTime::now()
+                .duration_since(t)
+                .unwrap_or_default()
+                .as_secs()
+                / 86_400
+        });
     dir.size = dir_size(&path);
     if dir.size >= MIN_SIZE_MB * 1024 * 1024 {
         let _ = tx.send(ScanMsg::Found(dir.clone()));
@@ -144,6 +154,7 @@ fn cache_candidates(home: &Path, seen: &mut HashSet<PathBuf>) -> Vec<DirInfo> {
                 size: 0,
                 dtype: "cache".into(),
                 protected: false,
+                age_days: None,
             })
         })
         .collect()
@@ -161,6 +172,56 @@ fn scan_global_caches(home: &Path, seen: &mut HashSet<PathBuf>, tx: &mpsc::Sende
         },
         |mut dir| measure(&mut dir, tx),
     );
+}
+
+pub(crate) fn is_generated_output(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if ![
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "Cargo.toml",
+        "CMakeLists.txt",
+        "meson.build",
+        "build.gradle",
+        "build.gradle.kts",
+        "Makefile",
+    ]
+    .iter()
+    .any(|manifest| parent.join(manifest).is_file())
+    {
+        return false;
+    }
+    if parent.ancestors().any(|p| p.join(".git").exists()) {
+        let ignored = Command::new("git")
+            .args(["--no-optional-locks", "check-ignore", "-q", "--", name])
+            .current_dir(parent)
+            .status()
+            .is_ok_and(|s| s.success());
+        return ignored
+            && Command::new("git")
+                .args(["--no-optional-locks", "ls-files", "--", name])
+                .current_dir(parent)
+                .output()
+                .is_ok_and(|o| o.status.success() && o.stdout.is_empty());
+    }
+    let Ok(rules) = fs::read_to_string(parent.join(".gitignore")) else {
+        return false;
+    };
+    let mut ignored = false;
+    for rule in rules.lines().map(str::trim) {
+        if rule.starts_with('!') {
+            ignored = false;
+        } else if rule.trim_start_matches('/').trim_end_matches('/') == name {
+            ignored = true;
+        }
+    }
+    ignored
 }
 
 fn discover(
@@ -189,6 +250,7 @@ fn discover(
                 size: 0,
                 dtype: "docker".into(),
                 protected: true,
+                age_days: None,
             },
         );
         return;
@@ -212,7 +274,9 @@ fn discover(
                 continue;
             }
             let managed = managed_store(&path);
-            if managed || TARGET_DIRS.contains(&name) {
+            let candidate = TARGET_DIRS.contains(&name)
+                && (!matches!(name, "build" | "dist") || is_generated_output(&path));
+            if managed || candidate {
                 if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
                     continue;
                 }
@@ -221,7 +285,9 @@ fn discover(
                     .unwrap_or(&path)
                     .display()
                     .to_string();
-                let is_protected = protected.iter().any(|r| path.starts_with(r));
+                let is_protected = protected
+                    .iter()
+                    .any(|r| path.starts_with(r) || r.starts_with(&path));
                 submit(
                     device_id(&path),
                     DirInfo {
@@ -234,6 +300,7 @@ fn discover(
                             name.to_owned()
                         },
                         protected: is_protected || managed,
+                        age_days: None,
                     },
                 );
             } else if !name.starts_with('.') && name != "target" {
@@ -504,6 +571,77 @@ mod tests {
         assert!(dirs[1].protected && dirs[1].selectable());
         assert_eq!(dirs[2].rel_path, "service/node_modules");
         assert!(dirs[2].protected && !dirs[2].selectable());
+    }
+
+    #[test]
+    fn discovery_finds_generated_outputs_but_keeps_unverified_sources() {
+        let fixture = Fixture::new("outputs");
+        let root = &fixture.0;
+        for path in [
+            "project/.svelte-kit/node_modules",
+            "project/.local-build",
+            "project/.next",
+            "project/.turbo",
+            "project/build",
+            "project/dist",
+            "source/build",
+            "source/dist",
+            ".stversions/project/.local-build",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        fs::write(root.join("project/package.json"), "{}").unwrap();
+        fs::write(root.join("project/.gitignore"), "/build/\n/dist\n").unwrap();
+        fs::write(root.join("source/package.json"), "{}").unwrap();
+        let mut dirs = Vec::new();
+        discover(
+            root,
+            &[],
+            &mut HashSet::new(),
+            &mut |_, dir| dirs.push(dir),
+            |_| false,
+        );
+        let mut names: Vec<_> = dirs.into_iter().map(|d| d.rel_path).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "project/.local-build",
+                "project/.next",
+                "project/.svelte-kit",
+                "project/.turbo",
+                "project/build",
+                "project/dist"
+            ]
+        );
+        fs::write(root.join("project/.gitignore"), "build\n!build\n").unwrap();
+        assert!(!is_generated_output(&root.join("project/build")));
+    }
+
+    #[test]
+    fn generated_output_with_tracked_files_is_not_selectable() {
+        let fixture = Fixture::new("tracked");
+        let root = &fixture.0;
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        fs::write(root.join("build/source.txt"), "source").unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(git(&["add", "build/source.txt"]).status.success());
+        fs::write(root.join(".gitignore"), "/build/\n").unwrap();
+        assert!(!is_generated_output(&root.join("build")));
+        assert!(
+            git(&["rm", "--cached", "-f", "build/source.txt"])
+                .status
+                .success()
+        );
+        assert!(is_generated_output(&root.join("build")));
     }
 
     #[test]
