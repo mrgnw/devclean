@@ -11,6 +11,9 @@
 		<string>--prune</string>
 	</array>
 
+	<key>WorkingDirectory</key>
+	<string>/Users/m</string>
+
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>

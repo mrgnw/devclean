@@ -37,7 +37,7 @@ devclean --prune [DAYS]
 `DAYS` defaults to 14. No TUI. It:
 
 1. Deletes per-workspace cargo build dirs whose source workspace no longer exists, or whose newest file is older than `DAYS` days. A dir with no readable workspace paths is kept.
-2. Runs `uv cache prune`.
+2. Runs `uv cache prune` when uv and its cache are idle. A busy cache is skipped until the next scheduled run.
 3. Runs `pnpm store prune`.
 
 It prints one line per step. It exits 1 if `uv` or `pnpm` fails or is not on `PATH`; the build-dir step never sets the exit code.
@@ -73,8 +73,10 @@ Logs (the directory must exist, or launchd cannot open them):
 launchd gives jobs a minimal `PATH` that cannot find `uv` or `pnpm`. The plist lists:
 
 - `~/.local/bin`: `uv`
-- `~/.local/share/fnm/aliases/default/bin`: `pnpm`, which is a Node script and needs `node` on the same `PATH`
-- `/opt/homebrew/bin`
+- `~/.local/share/fnm/aliases/default/bin`: `node`
+- `/opt/homebrew/bin`: `pnpm`
+
+The plist sets the working directory to the home folder so pnpm can write its store-discovery probe. Jobs launched from `/` fail that probe.
 
 If the Node manager or its default alias directory changes, update that `PATH` in the plist and reinstall it as above. Otherwise `--prune` exits 1 every night.
 
