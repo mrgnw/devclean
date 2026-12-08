@@ -1447,6 +1447,14 @@ fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
 }
 
 fn run_cleanup(bin: &str, args: &[&str]) -> Result<String, String> {
+	if bin == "uv"
+		&& Command::new("pgrep")
+			.args(["-x", "uv"])
+			.output()
+			.is_ok_and(|output| output.status.success())
+	{
+		return Ok("uv cache prune: skipped (uv is running)".into());
+	}
     let output = Command::new(bin)
         .args(args)
         .output()
@@ -1461,7 +1469,15 @@ fn run_cleanup(bin: &str, args: &[&str]) -> Result<String, String> {
         ));
     }
     let err = String::from_utf8_lossy(&output.stderr);
-    let first = err.lines().next().unwrap_or("failed");
+	if bin == "uv" && output.status.code() == Some(2) && err.contains("Cache is currently in-use") {
+		return Ok("uv cache prune: skipped (cache in use)".into());
+	}
+	let out = String::from_utf8_lossy(&output.stdout);
+	let first = err
+		.lines()
+		.chain(out.lines())
+		.find(|line| !line.trim().is_empty())
+		.unwrap_or("failed");
     Err(format!(
         "{bin} {}: {} ({})",
         args.join(" "),
