@@ -334,11 +334,14 @@ mod tests {
             b"Signature: 8a477f597d28d172789f06886806bc55",
         )
         .unwrap();
-        let dep = format!(
-            "\0{}\0{}\0",
-            source.join("src/main.rs").display(),
-            source.join("src/lib.rs").display()
-        );
+		let mut dep = Vec::new();
+		for file in ["src/main.rs", "src/lib.rs"] {
+			let path = source.join(file).display().to_string();
+			dep.push(1);
+			dep.extend((path.len() as u32).to_le_bytes());
+			dep.extend(path.as_bytes());
+			dep.push(0);
+		}
         fs::write(fp.join("dep-lib-app"), dep).unwrap();
         fs::write(dir.join("release/lib.rlib"), vec![0u8; 4096]).unwrap();
         dir
@@ -400,6 +403,49 @@ mod tests {
 
 		fs::remove_dir_all(&live_ws).ok();
 		fs::remove_dir_all(&base).ok();
+	}
+
+	#[test]
+	#[cfg(unix)]
+	fn missing_sources_of_a_live_or_unreachable_workspace_are_not_gone() {
+		let base = env::temp_dir().join(format!("devclean-keep-{}", std::process::id()));
+		let home = base.join("home");
+		let build = base.join("build");
+		let refactored = home.join("dev/refactored");
+		fs::create_dir_all(refactored.join(".git")).unwrap();
+		std::os::unix::fs::symlink("/Volumes/devclean-unmounted/app", home.join("dev/offline")).unwrap();
+		let spaced = home.join("dev/my app");
+		fs::create_dir_all(spaced.join("src")).unwrap();
+		fs::write(spaced.join("src/main.rs"), b"").unwrap();
+		let elsewhere = PathBuf::from(format!("/Volumes/old{}/dev/app", home.display()));
+
+		for (hash, source) in [
+			("1111", &refactored),
+			("2222", &home.join("dev/offline")),
+			("3333", &spaced),
+			("4444", &elsewhere),
+		] {
+			let dir = fake_build_dir(&build, hash, source);
+			assert!(!workspace_gone(&dir, &home), "{}", source.display());
+		}
+		assert!(!checkout_deleted(Path::new("/Volumes/devclean-unmounted/app/src/main.rs")));
+
+		fs::remove_dir_all(&base).ok();
+	}
+
+	#[test]
+	fn shared_build_dir_survives_its_last_worktree() {
+		let home = env::temp_dir().join(format!("devclean-shared-{}", std::process::id()));
+		let root = home.join("cache");
+		let hashed = fake_build_dir(&root, "1111", &home.join("dev/deleted"));
+		let shared = root.join("enframe");
+		fs::rename(&hashed, &shared).unwrap();
+
+		let p = prune_stale_build_dirs(&root, &home, 1000);
+		assert_eq!((p.gone, p.idle), (0, 0));
+		assert!(shared.is_dir());
+
+		fs::remove_dir_all(&home).ok();
 	}
 
     #[test]
@@ -1426,10 +1472,10 @@ fn workspace_build_dirs(build_root: &Path) -> Vec<PathBuf> {
     out
 }
 
-// cargo's dep-info files (`<profile>/.fingerprint/*/dep-*`, `<profile>/deps/*.d`) list the
-// source files of every crate. Paths under `home` or a worktree root, but outside the registry
-// and toolchain, belong to the workspace itself. If none of those still exist, the worktree 
-// was deleted and nothing will ever read this build dir again.
+// cargo's dep-info files (`<profile>/.fingerprint/*/dep-*`) store each source path as a
+// little-endian u32 length followed by the bytes. Absolute paths under `home` or a worktree
+// root, but outside the registry and toolchain, belong to the workspace itself. If every one
+// was deleted along with its checkout, nothing will ever read this build dir again.
 const SOURCE_PATH_SAMPLES: usize = 32;
 // Workspaces also live outside home: Paseo worktrees and throwaway review copies.
 const SOURCE_ROOTS: [&str; 2] = ["/Volumes/wd/paseo-worktrees", "/private/tmp"];
@@ -1438,60 +1484,77 @@ fn workspace_gone(build_dir: &Path, home: &Path) -> bool {
 	let roots: Vec<&Path> = std::iter::once(home)
 		.chain(SOURCE_ROOTS.map(Path::new))
 		.collect();
-    let skip = [home.join(".cargo"), home.join(".rustup")];
-    let mut seen = HashSet::new();
-    let mut any_exists = false;
-    let profiles = fs::read_dir(build_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir());
-    for profile in profiles {
-        let fingerprints = fs::read_dir(profile.join(".fingerprint"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .flat_map(|crate_dir| {
-                fs::read_dir(crate_dir.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-            })
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("dep-"))
-            });
-        for file in fingerprints {
-            let Ok(bytes) = fs::read(&file) else { continue };
-            for root in &roots {
-                let mut at = 0;
-                while let Some(i) = find(&bytes[at..], root.as_os_str().as_encoded_bytes()) {
-                    let start = at + i;
-                    let end = bytes[start..]
-                        .iter()
-                        .position(|b| matches!(b, b'\0' | b'\n' | b' ' | b':'))
-                        .map_or(bytes.len(), |n| start + n);
-                    at = end;
-                    let candidate =
-                        PathBuf::from(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-                    if skip.iter().any(|s| candidate.starts_with(s)) || !seen.insert(candidate.clone())
-                    {
-                        continue;
-                    }
-                    if candidate.exists() {
-                        any_exists = true;
-                    }
-                    if seen.len() >= SOURCE_PATH_SAMPLES || any_exists {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    !seen.is_empty() && !any_exists
+	let skip = [home.join(".cargo"), home.join(".rustup")];
+	let mut seen = HashSet::new();
+	for file in dep_info_files(build_dir) {
+		let Ok(bytes) = fs::read(&file) else { return false };
+		for root in &roots {
+			for source in recorded_paths(&bytes, root) {
+				if skip.iter().any(|s| source.starts_with(s)) || !seen.insert(source.clone()) {
+					continue;
+				}
+				if seen.len() >= SOURCE_PATH_SAMPLES || !checkout_deleted(&source) {
+					return false;
+				}
+			}
+		}
+	}
+	!seen.is_empty()
+}
+
+fn dep_info_files(build_dir: &Path) -> impl Iterator<Item = PathBuf> {
+	fn children(dir: PathBuf) -> impl Iterator<Item = PathBuf> {
+		fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+	}
+	children(build_dir.to_path_buf())
+		.flat_map(|profile| children(profile.join(".fingerprint")))
+		.flat_map(children)
+		.filter(|p| {
+			p.file_name()
+				.and_then(|n| n.to_str())
+				.is_some_and(|n| n.starts_with("dep-"))
+		})
+}
+
+// The length prefix rejects a root found in the middle of a longer path
+// (`/Volumes/old/Users/m/...`) and keeps paths containing spaces whole.
+fn recorded_paths(bytes: &[u8], root: &Path) -> Vec<PathBuf> {
+	let needle = root.as_os_str().as_encoded_bytes();
+	let mut paths = Vec::new();
+	let mut at = 0;
+	while let Some(i) = find(&bytes[at..], needle) {
+		let start = at + i;
+		at = start + needle.len();
+		let Some(prefix) = start.checked_sub(4).map(|p| &bytes[p..start]) else { continue };
+		let len = u32::from_le_bytes(prefix.try_into().expect("four bytes")) as usize;
+		let Some(path) = start.checked_add(len).and_then(|end| bytes.get(start..end)) else {
+			continue;
+		};
+		let path = PathBuf::from(String::from_utf8_lossy(path).into_owned());
+		if path.starts_with(root) {
+			paths.push(path);
+		}
+	}
+	paths
+}
+
+// A missing file proves nothing alone: it may have been renamed in a live checkout, or sit on
+// an unmounted volume. Only true when the deepest surviving ancestor is outside any project.
+fn checkout_deleted(source: &Path) -> bool {
+	for dir in source.ancestors() {
+		match fs::symlink_metadata(dir) {
+			Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+			Err(_) => return false,
+			Ok(_) => {}
+		}
+		return dir != source
+			&& dir != Path::new("/Volumes")
+			&& dir.is_dir()
+			&& !dir
+				.ancestors()
+				.any(|d| d.join(".git").exists() || d.join("Cargo.toml").exists());
+	}
+	false
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1520,7 +1583,9 @@ fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
         return pruned;
     };
     for path in workspace_build_dirs(build_root) {
-        let gone = workspace_gone(&path, home);
+		// A dir directly under the root is shared by every checkout of a repo (`build/enframe`).
+		// Its dep-info names only the last checkout that built, so only the idle rule applies.
+		let gone = path.parent() != Some(build_root) && workspace_gone(&path, home);
         if !gone && newest_mtime(&path) >= cutoff {
             continue;
         }
