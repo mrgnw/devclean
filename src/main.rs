@@ -268,6 +268,32 @@ mod tests {
         );
     }
 
+	#[test]
+	#[cfg(unix)]
+	fn uv_prune_runs_and_relies_on_uv_lock() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let root = env::temp_dir().join(format!("devclean-uv-{}", std::process::id()));
+		fs::create_dir_all(&root).unwrap();
+		let uv = root.join("uv");
+		fs::write(
+			&uv,
+			"#!/bin/sh\ncase $1 in\nfree) echo 'Removed 3 files';;\n*) echo \"$1\" >&2; exit 2;;\nesac\n",
+		)
+		.unwrap();
+		fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+		let uv = uv.to_str().unwrap();
+
+		assert!(run_cleanup(uv, &["free"]).unwrap().ends_with("Removed 3 files"));
+		assert_eq!(
+			run_cleanup(uv, &["Cache is currently in-use"]).unwrap(),
+			"uv cache prune: skipped (cache in use)"
+		);
+		assert!(run_cleanup(uv, &["corrupt cache"]).is_err());
+
+		fs::remove_dir_all(&root).ok();
+	}
+
     #[test]
     fn prune_drops_only_idle_build_dirs() {
         let root = env::temp_dir().join(format!("devclean-prune-{}", std::process::id()));
@@ -1480,14 +1506,6 @@ fn prune_stale_build_dirs(build_root: &Path, home: &Path, days: u64) -> Pruned {
 }
 
 fn run_cleanup(bin: &str, args: &[&str]) -> Result<String, String> {
-	if bin == "uv"
-		&& Command::new("pgrep")
-			.args(["-x", "uv"])
-			.output()
-			.is_ok_and(|output| output.status.success())
-	{
-		return Ok("uv cache prune: skipped (uv is running)".into());
-	}
     let output = Command::new(bin)
         .args(args)
         .output()
@@ -1502,7 +1520,7 @@ fn run_cleanup(bin: &str, args: &[&str]) -> Result<String, String> {
         ));
     }
     let err = String::from_utf8_lossy(&output.stderr);
-	if bin == "uv" && output.status.code() == Some(2) && err.contains("Cache is currently in-use") {
+	if Path::new(bin).ends_with("uv") && output.status.code() == Some(2) && err.contains("Cache is currently in-use") {
 		return Ok("uv cache prune: skipped (cache in use)".into());
 	}
 	let out = String::from_utf8_lossy(&output.stdout);

@@ -18,6 +18,8 @@
 	<dict>
 		<key>PATH</key>
 		<string>/Users/m/.local/bin:/Users/m/.local/share/fnm/aliases/default/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>UV_LOCK_TIMEOUT</key>
+		<string>3600</string>
 	</dict>
 
 	<key>StartCalendarInterval</key>
