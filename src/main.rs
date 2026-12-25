@@ -370,6 +370,38 @@ mod tests {
         fs::remove_dir_all(&home).ok();
     }
 
+	fn assert_deleted_workspace_is_gone(label: &str, source_root: &str) {
+		let base = env::temp_dir().join(format!("devclean-{label}-{}", std::process::id()));
+		let absent = Path::new(source_root).join(format!("devclean-absent-{}", std::process::id()));
+		let gone = fake_build_dir(&base, "1111", &absent);
+
+		assert!(workspace_gone(&gone, &base.join("home")));
+
+		fs::remove_dir_all(&base).ok();
+	}
+
+	#[test]
+	fn deleted_paseo_worktree_is_gone() {
+		assert_deleted_workspace_is_gone("wd", "/Volumes/wd/paseo-worktrees");
+	}
+
+	#[test]
+	#[cfg(target_os = "macos")]
+	fn private_tmp_workspace_is_gone_only_once_deleted() {
+		assert_deleted_workspace_is_gone("tmp", "/private/tmp");
+
+		let live_ws = PathBuf::from(format!("/private/tmp/devclean-live-{}", std::process::id()));
+		fs::create_dir_all(live_ws.join("src")).unwrap();
+		fs::write(live_ws.join("src/main.rs"), b"fn main() {}").unwrap();
+		let base = env::temp_dir().join(format!("devclean-tmp-live-{}", std::process::id()));
+		let live = fake_build_dir(&base, "2222", &live_ws);
+
+		assert!(!workspace_gone(&live, &base.join("home")));
+
+		fs::remove_dir_all(&live_ws).ok();
+		fs::remove_dir_all(&base).ok();
+	}
+
     #[test]
     fn configured_build_root_reads_cargo_config() {
         let home = env::temp_dir().join(format!("devclean-cfg-{}", std::process::id()));
@@ -1395,14 +1427,17 @@ fn workspace_build_dirs(build_root: &Path) -> Vec<PathBuf> {
 }
 
 // cargo's dep-info files (`<profile>/.fingerprint/*/dep-*`, `<profile>/deps/*.d`) list the
-// source files of every crate. Paths under `home` but outside the registry and toolchain
-// belong to the workspace itself. If none of those still exist, the worktree was deleted
-// and nothing will ever read this build dir again.
+// source files of every crate. Paths under `home` or a worktree root, but outside the registry
+// and toolchain, belong to the workspace itself. If none of those still exist, the worktree 
+// was deleted and nothing will ever read this build dir again.
 const SOURCE_PATH_SAMPLES: usize = 32;
+// Workspaces also live outside home: Paseo worktrees and throwaway review copies.
+const SOURCE_ROOTS: [&str; 2] = ["/Volumes/wd/paseo-worktrees", "/private/tmp"];
 
 fn workspace_gone(build_dir: &Path, home: &Path) -> bool {
-    let home_str = home.to_string_lossy();
-    let prefix = home_str.as_bytes();
+	let roots: Vec<&Path> = std::iter::once(home)
+		.chain(SOURCE_ROOTS.map(Path::new))
+		.collect();
     let skip = [home.join(".cargo"), home.join(".rustup")];
     let mut seen = HashSet::new();
     let mut any_exists = false;
@@ -1431,25 +1466,27 @@ fn workspace_gone(build_dir: &Path, home: &Path) -> bool {
             });
         for file in fingerprints {
             let Ok(bytes) = fs::read(&file) else { continue };
-            let mut at = 0;
-            while let Some(i) = find(&bytes[at..], prefix) {
-                let start = at + i;
-                let end = bytes[start..]
-                    .iter()
-                    .position(|b| matches!(b, b'\0' | b'\n' | b' ' | b':'))
-                    .map_or(bytes.len(), |n| start + n);
-                at = end;
-                let candidate =
-                    PathBuf::from(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-                if skip.iter().any(|s| candidate.starts_with(s)) || !seen.insert(candidate.clone())
-                {
-                    continue;
-                }
-                if candidate.exists() {
-                    any_exists = true;
-                }
-                if seen.len() >= SOURCE_PATH_SAMPLES || any_exists {
-                    return false;
+            for root in &roots {
+                let mut at = 0;
+                while let Some(i) = find(&bytes[at..], root.as_os_str().as_encoded_bytes()) {
+                    let start = at + i;
+                    let end = bytes[start..]
+                        .iter()
+                        .position(|b| matches!(b, b'\0' | b'\n' | b' ' | b':'))
+                        .map_or(bytes.len(), |n| start + n);
+                    at = end;
+                    let candidate =
+                        PathBuf::from(String::from_utf8_lossy(&bytes[start..end]).into_owned());
+                    if skip.iter().any(|s| candidate.starts_with(s)) || !seen.insert(candidate.clone())
+                    {
+                        continue;
+                    }
+                    if candidate.exists() {
+                        any_exists = true;
+                    }
+                    if seen.len() >= SOURCE_PATH_SAMPLES || any_exists {
+                        return false;
+                    }
                 }
             }
         }
