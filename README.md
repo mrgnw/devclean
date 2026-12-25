@@ -41,7 +41,7 @@ devclean --prune [DAYS]
 
 1. Deletes per-workspace cargo build dirs whose source workspace no longer exists, or whose newest file is older than `DAYS` days. A dir with no readable workspace paths is kept.
 2. Cleans ignored, untracked `node_modules`, `.svelte-kit`, and `target` directories in linked Git worktrees under `~/.paseo/worktrees` and `/Volumes/wd/paseo-worktrees`. The whole checkout must be older than `DAYS`, clean, outside protected roots, and fully pushed to its upstream. If the upstream cannot be checked, the checkout is kept.
-3. Runs `uv cache prune` when uv and its cache are idle. A busy cache is skipped until the next scheduled run.
+3. Runs `uv cache prune`, which waits for uv's cache lock. The nightly job waits up to an hour (`UV_LOCK_TIMEOUT`), then skips until the next run.
 4. Runs `pnpm store prune`.
 
 It prints one line per step. It exits 1 if `uv` or `pnpm` fails or is not on `PATH`; the build-dir step never sets the exit code.
