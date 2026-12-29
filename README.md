@@ -91,3 +91,7 @@ The worktree safety test uses a temporary repository and remote. Run the test su
 ```sh
 cargo test
 ```
+
+## License
+
+[MIT](LICENSE)
